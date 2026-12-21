@@ -4,10 +4,10 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.5.0] - 2026-12-21
 
-To be released as v1.5.0. It closes two kinds of silent loss: walks that stepped
-over part of a damaged volume and returned nil, and extraction that lost,
+This release closes two kinds of silent loss: walks that stepped over part
+of a damaged volume and returned nil, and extraction that lost,
 overwrote or misplaced evidence and returned nil (issue #2). The Go API is
 additive: nothing was removed, renamed or re-signatured. Three defaults changed
 because they were the bug, and are listed under Changed. `ExtractEntryContent`
@@ -99,7 +99,6 @@ and an error it returns stops the walk and is returned unchanged.
 - **`ExtractAllFiles` reports a directory the walk did not deliver whole**. It is
   `OutcomeContentsNotWalked`, carrying the walk's `SkipReason`, so a volume with
   an unreadable or truncated directory no longer extracts with a nil error.
-
 - **`StopOnReadError` refuses every omission of live data** (XFAT-6). It used to
   stop only at an unreadable directory. A live directory read only in part, one
   whose name is blank, one naming a cluster outside the heap, one on the

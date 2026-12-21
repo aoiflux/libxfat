@@ -153,15 +153,18 @@ The internal parser architecture and zero-copy boundaries are documented in
 The module currently targets Go 1.25 as declared in `go.mod`.
 
 The import path is `github.com/aoiflux/libxfat`, unchanged. The current release
-is v1.4.2, a fix release: names of 241 to 255 code units are no longer dropped
-from listings, walks and recovery - see [RELEASE_NOTES.md](RELEASE_NOTES.md).
-v1.4.1 before it was additive: `WalkOptions.OnSkip` reports the directories a walk
-did not descend into or read only in part, `OnRecoveredScan` reports what the
-free-space sweep could not cover, and a walk that includes deleted records no
-longer loses a live directory that reused a deleted one's cluster. v1.4.0 added
-a file-relative offset to every extent and a schema-version header to the report,
-and v1.3.0 renamed and removed some exported API; see [CHANGELOG.md](CHANGELOG.md)
-for each release and why.
+is v1.5.0. Walks no longer step over part of a damaged volume in silence:
+`StopOnReadError` refuses every omission of live data, and `OnSkip` reports each
+one, including entry sets the parser could not assemble. Extraction no longer
+loses, overwrites or misplaces evidence ([issue #2](https://github.com/aoiflux/libxfat/issues/2)):
+it stays inside the destination, refuses what is already there, and reports
+every entry it did not write whole. `ExtractEntryContent` now refuses a path
+that exists, which breaks a caller that overwrote on purpose - see
+[RELEASE_NOTES.md](RELEASE_NOTES.md). v1.4.2 before it stopped dropping names of
+241 to 255 code units, and v1.4.1 added `WalkOptions.OnSkip` and
+`OnRecoveredScan`. v1.4.0 added a file-relative offset to every extent and a
+schema-version header to the report, and v1.3.0 renamed and removed some
+exported API; see [CHANGELOG.md](CHANGELOG.md) for each release and why.
 
 ## Quick Start
 
