@@ -221,7 +221,28 @@ type WalkOptions struct {
 func (e *ExFAT) Walk(ctx context.Context,
 	fn func(path string, parentFirstCluster uint32, entry Entry) error,
 ) error {
-	return e.walk(ctx, WalkOptions{}, fn)
+	return e.walk(ctx, WalkOptions{}, publicWalkFn(fn))
+}
+
+// walkFn is the callback the traversal itself drives. It carries one fact the
+// exported callback does not: how many directories lie between the root and the
+// entry, counting the root's children as depth 0.
+//
+// Extraction needs it to rebuild an entry's place in the tree. The composed path
+// cannot be split back into components, because a name on a damaged or hostile
+// volume can itself contain a "/", so the component count is the only
+// unambiguous record of where an entry sits.
+type walkFn func(path string, depth int, parentFirstCluster uint32, entry Entry) error
+
+// publicWalkFn adapts an exported walk callback to walkFn. A nil fn stays nil, so
+// that walk still reports ErrNilCallback for it.
+func publicWalkFn(fn func(path string, parentFirstCluster uint32, entry Entry) error) walkFn {
+	if fn == nil {
+		return nil
+	}
+	return func(path string, _ int, parent uint32, entry Entry) error {
+		return fn(path, parent, entry)
+	}
 }
 
 // WalkWithOptions calls fn for every entry the options select.
@@ -303,7 +324,7 @@ func (e *ExFAT) Walk(ctx context.Context,
 func (e *ExFAT) WalkWithOptions(ctx context.Context, opts WalkOptions,
 	fn func(path string, parentFirstCluster uint32, entry Entry) error,
 ) error {
-	return e.walk(ctx, opts, fn)
+	return e.walk(ctx, opts, publicWalkFn(fn))
 }
 
 // treeWalk is the state of one traversal. Both exported shapes go through it, so
@@ -312,7 +333,7 @@ func (e *ExFAT) WalkWithOptions(ctx context.Context, opts WalkOptions,
 type treeWalk struct {
 	fs   *ExFAT
 	opts WalkOptions
-	fn   func(string, uint32, Entry) error
+	fn   walkFn
 	prog *scanProgress
 	// seen holds the first cluster of every directory already descended into,
 	// and of every live directory whose read was attempted.
@@ -320,9 +341,7 @@ type treeWalk struct {
 	maxDepth int
 }
 
-func (e *ExFAT) walk(ctx context.Context, opts WalkOptions,
-	fn func(path string, parentFirstCluster uint32, entry Entry) error,
-) error {
+func (e *ExFAT) walk(ctx context.Context, opts WalkOptions, fn walkFn) error {
 	if ctx == nil {
 		return ErrNilContext
 	}
@@ -381,7 +400,7 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 		}
 
 		path := prefix + entry.Name()
-		if err := w.fn(path, parent, entry); err != nil {
+		if err := w.fn(path, depth, parent, entry); err != nil {
 			return err
 		}
 
@@ -614,7 +633,7 @@ func (w *treeWalk) recovered() error {
 		// The parent cluster is zero because there is none: the directory that
 		// listed these is gone, which is what makes them carvings rather than
 		// entries. Entry.EntrySetOffset still says where each record is.
-		if ferr := w.fn(prefix+entry.Name(), 0, entry); ferr != nil {
+		if ferr := w.fn(prefix+entry.Name(), 0, 0, entry); ferr != nil {
 			return ferr
 		}
 	}
