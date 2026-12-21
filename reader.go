@@ -113,6 +113,16 @@ func isEOF(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, ErrEOF)
 }
 
+// imageEnded reports whether err says the image ended partway through a read:
+// either of isEOF's forms, which mean the read started at or past the end, or
+// io.ErrUnexpectedEOF, which means it started inside the image and ran off it. A
+// reader that can use what came before the end - a directory listing - accepts
+// all three alike; telling only two of them apart is how a directory whose last
+// cluster straddled the end of the image came to lose every child it had.
+func imageEnded(err error) bool {
+	return isEOF(err) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // sectionReader returns a reader over length bytes of the image starting at
 // off, bounded by the known image size when there is one.
 func (v *VBR) sectionReader(off int64, length int64) (*io.SectionReader, error) {

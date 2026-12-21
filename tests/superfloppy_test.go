@@ -136,7 +136,20 @@ type sfEntrySet struct {
 	// uint64 because zero is a meaningful value - an allocation nothing was ever
 	// written into - and cannot double as "same as size".
 	validSize *uint64
+	// vendorSecondaries appends that many Vendor Extension records (section 7.8 of
+	// the specification) after the name records. They are benign secondaries: they
+	// count toward SecondaryCount and the set checksum like any other, and a reader
+	// that does not recognise them must still accept the set.
+	vendorSecondaries int
 }
+
+// sfVendorExtensionType is the in-use Vendor Extension entry type; clearing bit 7
+// gives the deleted form, as for every other record.
+const sfVendorExtensionType = 0xE0
+
+// sfVendorGUID is the VendorGuid the fixture writes. Its value is arbitrary; only
+// its presence in the checksum matters.
+var sfVendorGUID = [16]byte{0x6c, 0x69, 0x62, 0x78, 0x66, 0x61, 0x74, 0x2d, 0x76, 0x65, 0x6e, 0x64, 0x6f, 0x72, 0x00, 0x01}
 
 // sfValid is validSize's constructor, so a fixture entry can be written inline.
 func sfValid(n uint64) *uint64 { return &n }
@@ -212,7 +225,7 @@ func sfSpecChecksum(entries []byte) uint16 {
 func sfBuildEntrySet(s sfEntrySet) []byte {
 	units := utf16.Encode([]rune(s.name))
 	nameRecords := (len(units) + 14) / 15
-	secondaries := 1 + nameRecords
+	secondaries := 1 + nameRecords + s.vendorSecondaries
 
 	set := make([]byte, (1+secondaries)*32)
 
@@ -270,6 +283,15 @@ func sfBuildEntrySet(s sfEntrySet) []byte {
 			}
 			binary.LittleEndian.PutUint16(rec[2+j*2:4+j*2], unit)
 		}
+	}
+
+	for i := 0; i < s.vendorSecondaries; i++ {
+		rec := set[(2+nameRecords+i)*32 : (3+nameRecords+i)*32]
+		rec[0] = sfVendorExtensionType
+		if s.deleted {
+			rec[0] &^= 0x80
+		}
+		copy(rec[2:18], sfVendorGUID[:])
 	}
 
 	binary.LittleEndian.PutUint16(primary[2:4], sfSpecChecksum(set))

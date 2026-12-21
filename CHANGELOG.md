@@ -4,6 +4,109 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+To be released as v1.5.0. The Go API is additive: one reason, one type and two
+errors are new, and nothing was removed, renamed or re-signatured. One default
+changed because it was itself the bug: `StopOnReadError` now stops at every
+omission of live data, not only at an unreadable directory (see Changed). A walk
+of a healthy volume reports what it did before, with one exception, listed under
+Fixed: a file whose entry set carries a vendor extension record now appears. The
+report schema is unchanged.
+
+**The walk contract.** With `StopOnReadError` set, a walk either delivers every
+live entry it reaches, or returns a `*SkipError` naming the first one it could
+not deliver; `errors.Is(err, ErrWalkIncomplete)` holds, and the error unwraps to
+the cause. A revisit, a `MaxDepth` the caller chose, and the loss of a deleted
+directory's contents are reported but do not stop it. Without it, `OnSkip` is
+called exactly once for every omission - a directory not entered, a listing cut
+short, an entry set that would not parse - with the path, the entry's identity,
+a typed `SkipReason` and the cause as an error value. `SkipPartialRead` delivers
+the children read before the cut, `SkipEntrySetDropped` withholds only the set
+itself, and every other reason delivers none of the directory's children.
+`OnSkip` belongs to one walk, so concurrent walks never see each other's skips,
+and an error it returns stops the walk and is returned unchanged.
+
+### Added
+
+- **`SkipEntrySetDropped`** (`"entry-set-dropped"`), a seventh `SkipReason`: a
+  live file entry set in a directory the walk read could not be assembled into
+  an entry, so the walk callback never received it. The path is the containing
+  directory's, `/` for the root, because the set's own name may be partial or
+  missing. The entry carries the set's address (`ParentFirstCluster`,
+  `EntrySlotIndex`, `EntrySetOffset`) and whatever was read of its name, cluster
+  and length. The error wraps `ErrEntrySetDropped` and says why. A directory's
+  dropped sets are reported after its own callback and before its children, and
+  the root's before the first root entry. A deleted set that does not reassemble
+  is ordinary residue of deletion and is not reported.
+- **`SkipError`**, what a `StopOnReadError` walk returns instead of skipping live
+  data: `Path`, `Entry`, `Reason` and `Err`, the arguments `OnSkip` would have
+  received. It matches **`ErrWalkIncomplete`** and unwraps to `Err`, so a check
+  such as `errors.Is(err, ErrBadCluster)` keeps working.
+- **`ErrEntrySetDropped`** and **`ErrWalkIncomplete`**.
+
+### Changed
+
+- **`StopOnReadError` refuses every omission of live data** (XFAT-6). It used to
+  stop only at an unreadable directory. A live directory read only in part, one
+  whose name is blank, one naming a cluster outside the heap, one on the
+  library's own depth ceiling, and a dropped entry set all passed, and with
+  `OnSkip` unset the walk returned nil. Each now stops it. `SkipRevisit`,
+  `SkipDeletedUnrecoverable`, `SkipDepthLimit` under a `MaxDepth` the caller set,
+  and a deleted directory's partial read or missing cluster still do not. An
+  unreadable directory, live or deleted, stops it as before, but the error is now
+  a `*SkipError` wrapping the read's error rather than the read's error itself.
+  To keep the old behaviour, leave `StopOnReadError` unset and refuse what you
+  choose from `OnSkip`.
+
+### Fixed
+
+- **A live entry set with a bad stream extension vanished** (XFAT-1). A stream
+  extension naming a first cluster outside the heap, or a length larger than the
+  heap, left the set without a stream, and the parser discarded it. With
+  `Strict` and `RejectChecksumMismatch`, a set whose checksum did not verify was
+  withheld the same way. Neither reached the walk callback or `OnSkip`, so a
+  tool comparing two states of a volume read the file as deleted. Each is now
+  reported as `SkipEntrySetDropped`; the checksum case's error also matches
+  `ErrNameChecksumMismatch`.
+- **Other abandoned entry sets vanished the same way** (XFAT-3). These were a
+  primary whose SecondaryCount is outside 1..18; a set cut off by the next
+  primary, by the end-of-directory record or by the end of the directory's
+  data; and a set holding a secondary record of the wrong allocation state.
+  Each is now reported as `SkipEntrySetDropped`. A refused primary's own
+  secondaries could also be spliced onto an earlier unfinished set, giving it
+  another file's name; they no longer can.
+- **A file whose entry set carries a vendor record was lost on a healthy
+  volume** (XFAT-4). The specification counts vendor extension and vendor
+  allocation records, like every benign secondary, in SecondaryCount and in the
+  set checksum. The parser counted only the stream and name records, so such a
+  set never completed. Every secondary now counts. A critical secondary the
+  library does not recognise drops the set, with a reason, as the specification
+  requires.
+- **A directory whose last cluster straddled the end of a truncated image lost
+  every child** (XFAT-2). A cut on a cluster boundary was already
+  `SkipPartialRead` with the children read before it. A cut inside the last
+  cluster failed the read and discarded the earlier clusters too, as
+  `SkipReadError`. It is now `SkipPartialRead` with an error wrapping
+  `io.ErrUnexpectedEOF`, and every whole record before the cut is delivered; a
+  torn final record is never taken for the end-of-directory record. A deleted
+  directory being descended, which lost everything to either kind of cut, is
+  treated the same way. The same change reaches the `$BitMap` and `$UpCase`
+  streams, which are read only to their recorded length: when the image ends
+  inside such a stream's last cluster but after its last byte, the stream is now
+  read, where before the missing slack failed it with `io.ErrUnexpectedEOF`.
+- **A directory whose FAT chain ended before its recorded length passed as
+  complete** (XFAT-5). It is now `SkipPartialRead` with an error wrapping
+  `ErrTruncatedChain`. A contiguous directory is read by its length and cannot be
+  cut short this way.
+
+Not changed: `ReadDir`, `ReadRootDir` and `RecoverDeletedEntries` return what
+they did before, and do not report dropped sets; `ReadDir` still fails a
+directory whose last cluster straddles the end of the image with
+`io.ErrUnexpectedEOF`. `Report` and `ReportDeep` do not surface skips. A sweep
+with `IncludeRecovered` whose `$BitMap` data, not only its cluster, runs past the
+end of the image still fails.
+
 ## [1.4.2] - 2026-11-09
 
 A fix release. The Go API and the report schema are unchanged.

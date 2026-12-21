@@ -218,3 +218,15 @@ var ErrNilContext = errors.New("context is nil")
 
 // ErrNilCallback reports a nil function passed to a walk.
 var ErrNilCallback = errors.New("callback is nil")
+
+// ErrEntrySetDropped is wrapped by the error a walk passes to OnSkip with
+// SkipEntrySetDropped: a live file entry set was found in a directory but could
+// not be assembled into an entry. The rest of the message says why, and a cause
+// that has a sentinel of its own - ErrNameChecksumMismatch - is wrapped as well.
+var ErrEntrySetDropped = errors.New("file entry set dropped")
+
+// ErrWalkIncomplete is matched by every *SkipError. It is what separates "the
+// tree this walk delivered is not the whole tree" from a cancellation or an error
+// the caller's own callback returned, without the caller having to know which
+// reasons exist.
+var ErrWalkIncomplete = errors.New("walk did not deliver every live entry")

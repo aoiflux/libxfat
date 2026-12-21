@@ -38,32 +38,75 @@ const (
 	// error is passed to OnSkip alongside this reason. A live directory ReadDir
 	// declines to read - one whose name is blank - arrives here too, with an error
 	// wrapping ErrInvalidEntry: ReadDir returns nothing for it and no error, which
-	// a walk would otherwise take for an empty directory.
+	// a walk would otherwise take for an empty directory. None of the directory's
+	// children are reported, including any read before the failure.
 	SkipReadError SkipReason = "read-error"
 	// SkipDepthLimit: the directory sits on WalkOptions.MaxDepth, so it is
-	// reported but not read.
+	// reported but not read, and none of its children are reported.
 	SkipDepthLimit SkipReason = "depth-limit"
 	// SkipRevisit: the directory's first cluster had already been descended into,
 	// or is the root's. A valid volume cannot produce this; it is a cycle or a
-	// cross-link, and the record naming it is still reported as evidence.
+	// cross-link, and the record naming it is still reported as evidence. Its
+	// children are not reported again: they were reported, once, under the path
+	// that reached the cluster first.
 	SkipRevisit SkipReason = "revisit"
 	// SkipInvalidCluster: the first cluster is outside the cluster heap, so there
-	// is nothing to read and no read to fail. The parser already refuses a record
-	// naming such a cluster while claiming data, so in practice this is a
-	// directory record whose DataLength is zero.
+	// is nothing to read and no read to fail, and no children are reported. The
+	// parser already refuses a record naming such a cluster while claiming data, so
+	// in practice this is a directory record whose DataLength is zero.
 	SkipInvalidCluster SkipReason = "invalid-cluster"
 	// SkipDeletedUnrecoverable: DescendDeletedDirectories was set, but the deleted
 	// directory's first cluster is allocated again, so its bytes now belong to
-	// something else. See DescendDeletedDirectories.
+	// something else and none of them are reported as its children. See
+	// DescendDeletedDirectories.
 	SkipDeletedUnrecoverable SkipReason = "deleted-unrecoverable"
 	// SkipPartialRead: the directory was descended into, but only part of it could
-	// be read. The children that were read are reported after this, and the error
-	// passed alongside says what cut the read short - the end of the image, for a
-	// live directory, or for a deleted one a cluster the bitmap says is in use
-	// again, as an error wrapping ErrDeletedEntry. libfat has no such reason: a FAT
-	// directory is read whole or fails.
+	// be read. The children that were read before the cut are reported after this,
+	// and the error passed alongside says what cut the read short:
+	//
+	//   - the end of the image, as io.EOF or ErrEOF when it falls on a cluster
+	//     boundary and io.ErrUnexpectedEOF when it falls inside a cluster, whose
+	//     whole records are still read;
+	//   - for a FAT-chained directory, a chain that ends before the directory's
+	//     DataLength does, as an error wrapping ErrTruncatedChain;
+	//   - for a deleted directory, a cluster the bitmap says is in use again, as an
+	//     error wrapping ErrDeletedEntry.
+	//
+	// libfat has no such reason: a FAT directory is read whole or fails.
 	SkipPartialRead SkipReason = "partial-read"
+	// SkipEntrySetDropped: a live file entry set in a directory the walk read
+	// could not be assembled into an entry, so the walk callback never received
+	// it. It is the one reason that does not name a directory the walk declined:
+	// only the set itself is missing, and its siblings are reported. See OnSkip for
+	// what the path and entry hold, and ErrEntrySetDropped for the error.
+	SkipEntrySetDropped SkipReason = "entry-set-dropped"
 )
+
+// SkipError is what a walk with WalkOptions.StopOnReadError set returns in place
+// of skipping live data. Path, Entry and Reason are what OnSkip would have been
+// handed; Err is the cause, and nil for a reason that carries none.
+//
+// It matches ErrWalkIncomplete and unwraps to Err, so a check written against the
+// underlying error, such as errors.Is(err, ErrBadCluster), keeps holding.
+type SkipError struct {
+	Path   string
+	Entry  Entry
+	Reason SkipReason
+	Err    error
+}
+
+func (e *SkipError) Error() string {
+	if e.Err == nil {
+		return fmt.Sprintf("walk incomplete at %q (%s)", e.Path, e.Reason)
+	}
+	return fmt.Sprintf("walk incomplete at %q (%s): %v", e.Path, e.Reason, e.Err)
+}
+
+// Unwrap returns the cause, so errors.Is and errors.As see through to it.
+func (e *SkipError) Unwrap() error { return e.Err }
+
+// Is reports whether target is ErrWalkIncomplete, which every SkipError matches.
+func (e *SkipError) Is(target error) bool { return target == ErrWalkIncomplete }
 
 // RecoveredScanResult is the free-space sweep's own account of what it covered,
 // which the entries it carves do not carry.
@@ -155,34 +198,68 @@ type WalkOptions struct {
 	//
 	// A directory sitting on the limit is still reported; only its contents are
 	// not read. Exceeding the limit is not an error, because a crafted image that
-	// nests a million directories should truncate a walk rather than fail it.
+	// nests a million directories should truncate a walk rather than fail it -
+	// unless StopOnReadError is set and the limit is the library's ceiling rather
+	// than one the caller chose, since then the walk did not deliver what it found.
 	// Set OnSkip to learn which directories were truncated this way: the only
 	// other signal is the absence of children under a directory the callback was
 	// handed, which is indistinguishable from an empty one.
 	MaxDepth int
 
-	// StopOnReadError makes a directory that cannot be read abort the walk and
-	// return the underlying error. By default such a directory is reported - its
-	// own record is real evidence whether or not what it points at survives - its
-	// contents are skipped, and the walk continues, which is the same choice
-	// FragmentResult makes when it returns the runs it managed to walk. OnSkip
-	// reports those directories without aborting anything.
+	// StopOnReadError makes the walk all or nothing for the live tree: it either
+	// delivers every live entry it reaches, or stops at the first one it cannot
+	// deliver and returns a *SkipError naming it, which matches ErrWalkIncomplete
+	// and unwraps to the cause. A directory that cannot be read, or can be read
+	// only in part, or names no cluster, or sits on the depth cap the library
+	// imposes, stops it; so does an entry set that could not be assembled.
+	//
+	// What a valid volume produces, or the caller asked for, is reported to OnSkip
+	// and does not stop it: SkipRevisit, whose target was delivered under the path
+	// that reached it first; SkipDepthLimit under a MaxDepth the caller chose;
+	// SkipDeletedUnrecoverable; and a deleted directory's partial read or missing
+	// cluster, since its children were never live. A deleted directory that cannot
+	// be read at all still stops the walk, as it always has.
+	//
+	// By default none of this stops anything: the directory is reported - its own
+	// record is real evidence whether or not what it points at survives - what
+	// could not be read is skipped, and the walk continues, which is the same
+	// choice FragmentResult makes when it returns the runs it managed to walk.
+	// OnSkip reports every such omission.
+	//
+	// Until v1.5.0 only an unreadable directory stopped the walk, and the error was
+	// the read's own rather than a *SkipError. A walk that relied on a partial read
+	// or a blank-named directory passing should leave this unset and refuse
+	// omissions from OnSkip instead.
 	StopOnReadError bool
 
-	// OnSkip is called for every directory the walk reported but did not descend
-	// into, or descended into only in part, with the reason and, for
-	// SkipReadError and SkipPartialRead, the error that stopped the read. It is
+	// OnSkip is called once for every omission: a directory the walk reported
+	// but did not descend into, one it descended into only in part, and a live
+	// entry set in a directory it read that could not be assembled into an entry.
+	// It receives the reason and, where there is one, the error behind it. It is
 	// how a caller tells an empty directory from a truncated one, which is
 	// otherwise impossible: both are reported without children.
 	//
-	// It is only ever called for the entry the walk callback was handed
-	// immediately before, with the same path, and at most once for each. The
-	// conditions are tested in the order SkipDepthLimit, SkipInvalidCluster,
-	// SkipRevisit, SkipReadError, SkipDeletedUnrecoverable, SkipPartialRead, and
-	// the first that holds is the one reported. A live directory named twice
-	// whose first read failed is reported SkipReadError and then SkipRevisit,
-	// because the cycle guard is marked before the attempt. SkipPartialRead is
-	// reported before the children that were read.
+	// It is called for the entry the walk callback was handed immediately before,
+	// with the same path, at most once for each. The conditions are tested in the
+	// order SkipDepthLimit, SkipInvalidCluster, SkipRevisit, SkipReadError,
+	// SkipDeletedUnrecoverable, SkipPartialRead, and the first that holds is the
+	// one reported. A live directory named twice whose first read failed is
+	// reported SkipReadError and then SkipRevisit, because the cycle guard is
+	// marked before the attempt.
+	//
+	// SkipEntrySetDropped is the exception, because the callback never had the
+	// entry: its path is the directory that held the set, and e is what was
+	// assembled of it - its ParentFirstCluster, EntrySlotIndex and EntrySetOffset
+	// always, its name, cluster and length as far as they were read. A
+	// directory's dropped sets are reported in slot order after its own callback
+	// and SkipPartialRead, if any, and before its children; the root's before any
+	// root entry, with the path "/". Deleted sets that do not reassemble are not
+	// reported: a healthy volume is full of them.
+	//
+	// Whether what was read before the fault is delivered depends on the reason.
+	// For SkipPartialRead it is, after the skip. For SkipEntrySetDropped only the
+	// set itself is missing. For every other reason the directory's children are
+	// not read at all.
 	//
 	// Nothing is reported for a file, for the $BitMap, $UpCase and synthetic
 	// entries - which name no directory data - for a deleted record
@@ -190,11 +267,9 @@ type WalkOptions struct {
 	// DescendDeletedDirectories is off: that last is the caller's own choice
 	// rather than something the walk decided.
 	//
-	// With StopOnReadError set, an unreadable directory aborts the walk and
-	// OnSkip is not called, because nothing was skipped. The blank-named
-	// directory ReadDir declines and a partly read directory are the exceptions:
-	// neither has ever been treated as a failure, so neither has ever aborted a
-	// walk, and both are reported here whether or not StopOnReadError is set.
+	// With StopOnReadError set, an omission it refuses stops the walk and OnSkip
+	// is not called for it, because nothing was skipped; the exemptions listed
+	// there are still reported here.
 	//
 	// An error returned by OnSkip stops the walk immediately and is returned
 	// unchanged, exactly as the walk callback's own error is.
@@ -357,7 +432,7 @@ func (e *ExFAT) walk(ctx context.Context, opts WalkOptions, fn walkFn) error {
 	// The root parse is also what publishes the volume label and the $BitMap and
 	// $UpCase streams, so it has to happen before anything that depends on them -
 	// which IncludeRecovered does.
-	root, err := e.ReadRootDir()
+	root, rootDropped, err := e.readRootDir()
 	if err != nil {
 		// A root that cannot be read leaves nothing to walk, so unlike any other
 		// directory this is always fatal.
@@ -377,6 +452,11 @@ func (e *ExFAT) walk(ctx context.Context, opts WalkOptions, fn walkFn) error {
 	// send the walk round it again.
 	w.seen[e.vbr.rootDirCluster] = struct{}{}
 
+	// The root has no callback of its own to follow, so what its parse could not
+	// assemble is reported before anything else.
+	if err := w.reportDropped("/", rootDropped); err != nil {
+		return err
+	}
 	if err := w.report(root, "/", e.vbr.rootDirCluster, 0); err != nil {
 		return err
 	}
@@ -408,19 +488,19 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 			continue
 		}
 		if depth+1 >= w.maxDepth {
-			if err := w.skip(path, entry, SkipDepthLimit, nil); err != nil {
+			if err := w.omit(path, entry, SkipDepthLimit, nil); err != nil {
 				return err
 			}
 			continue
 		}
 		if !w.fs.vbr.isValidCluster(entry.entryCluster) {
-			if err := w.skip(path, entry, SkipInvalidCluster, nil); err != nil {
+			if err := w.omit(path, entry, SkipInvalidCluster, nil); err != nil {
 				return err
 			}
 			continue
 		}
 		if _, done := w.seen[entry.entryCluster]; done {
-			if err := w.skip(path, entry, SkipRevisit, nil); err != nil {
+			if err := w.omit(path, entry, SkipRevisit, nil); err != nil {
 				return err
 			}
 			continue
@@ -442,10 +522,7 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 			if ctxErr := w.prog.ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 				return err
 			}
-			if w.opts.StopOnReadError {
-				return err
-			}
-			if serr := w.skip(path, entry, SkipReadError, err); serr != nil {
+			if serr := w.omit(path, entry, SkipReadError, err); serr != nil {
 				return serr
 			}
 			continue
@@ -457,10 +534,10 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 			var serr error
 			switch {
 			case !entry.IsDeleted():
-				serr = w.skip(path, entry, SkipReadError,
+				serr = w.omit(path, entry, SkipReadError,
 					fmt.Errorf("%w: ReadDir does not read a directory whose name is blank", ErrInvalidEntry))
 			case w.opts.DescendDeletedDirectories:
-				serr = w.skip(path, entry, SkipDeletedUnrecoverable, nil)
+				serr = w.omit(path, entry, SkipDeletedUnrecoverable, nil)
 			}
 			if serr != nil {
 				return serr
@@ -471,9 +548,12 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 			w.seen[entry.entryCluster] = struct{}{}
 		}
 		if got.cut != nil {
-			if serr := w.skip(path, entry, SkipPartialRead, got.cut); serr != nil {
+			if serr := w.omit(path, entry, SkipPartialRead, got.cut); serr != nil {
 				return serr
 			}
+		}
+		if err := w.reportDropped(path, got.dropped); err != nil {
+			return err
 		}
 		if err := w.report(got.entries, path+"/", entry.entryCluster, depth+1); err != nil {
 			return err
@@ -482,9 +562,50 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 	return nil
 }
 
-// skip reports a directory the walk did not descend into, if the caller asked to
-// hear about them. The nil check lives here so that the call sites in report read
-// the same way.
+// reportDropped reports the live entry sets a directory's parse could not
+// assemble. dir is the directory's own path, since the sets never got one.
+func (w *treeWalk) reportDropped(dir string, dropped []droppedSet) error {
+	for _, d := range dropped {
+		if err := w.omit(dir, d.entry, SkipEntrySetDropped, d.err); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// omit is where every omission goes: refused with a *SkipError when the caller
+// asked for all or nothing, and otherwise reported. Routing them all through one
+// place is what keeps the two promises - StopOnReadError's and OnSkip's - from
+// drifting apart as reasons are added.
+func (w *treeWalk) omit(path string, entry Entry, reason SkipReason, err error) error {
+	if w.refuses(entry, reason) {
+		return &SkipError{Path: path, Entry: entry, Reason: reason, Err: err}
+	}
+	return w.skip(path, entry, reason, err)
+}
+
+// refuses reports whether StopOnReadError stops the walk at this omission. See
+// StopOnReadError for why each exemption is one.
+func (w *treeWalk) refuses(entry Entry, reason SkipReason) bool {
+	if !w.opts.StopOnReadError {
+		return false
+	}
+	switch reason {
+	case SkipRevisit, SkipDeletedUnrecoverable:
+		return false
+	case SkipReadError:
+		// Including a deleted directory's, which has always stopped a strict walk.
+		return true
+	case SkipDepthLimit:
+		if w.opts.MaxDepth > 0 && w.opts.MaxDepth <= maxWalkDepth {
+			return false
+		}
+	}
+	return !entry.IsDeleted()
+}
+
+// skip reports an omission, if the caller asked to hear about them. The nil check
+// lives here so that omit reads the same way for every reason.
 func (w *treeWalk) skip(path string, entry Entry, reason SkipReason, err error) error {
 	if w.opts.OnSkip == nil {
 		return nil
@@ -502,6 +623,8 @@ type listing struct {
 	// cut is set when only part of the directory could be read, and says why;
 	// entries holds what came before it.
 	cut error
+	// dropped holds the live entry sets the parse could not assemble.
+	dropped []droppedSet
 }
 
 // children reads a directory entry's contents.
@@ -519,21 +642,26 @@ func (w *treeWalk) children(entry Entry) (listing, error) {
 		return listing{declined: true}, nil
 	}
 
-	// This is ReadDir's read, with the one fact ReadDir does not return: whether
-	// the end-of-directory record was reached.
-	entries, complete, err := w.fs.readDirEntries(entry)
-	if err != nil && !isEOF(err) {
+	// This is ReadDir's read, with the facts ReadDir does not return: whether the
+	// end-of-directory record was reached, whether the chain ran out early, and
+	// which sets the parse dropped.
+	got, err := w.fs.readDirEntries(entry)
+	if err != nil && !imageEnded(err) {
 		return listing{}, err
 	}
-	// The end of a truncated image is tolerated, as ReadDir tolerates it: it is
-	// not a reason to lose the records that were there. It is only a loss when it
-	// came before the end-of-directory record; a directory whose records had
-	// already ended lost nothing to it.
-	got := listing{entries: entries}
-	if err != nil && !complete {
-		got.cut = err
+	// The end of a truncated image is tolerated - whether it falls on a cluster
+	// boundary or inside the last cluster - because it is not a reason to lose
+	// the records that were there. It is only a loss when it came before the
+	// end-of-directory record; a directory whose records had already ended lost
+	// nothing to it.
+	l := listing{entries: got.entries, dropped: got.dropped}
+	switch {
+	case err != nil && !got.complete:
+		l.cut = err
+	case err == nil:
+		l.cut = got.short
 	}
-	return got, nil
+	return l, nil
 }
 
 // deletedChildren reads the records that survive in a deleted directory's
@@ -593,12 +721,26 @@ func (w *treeWalk) deletedChildren(entry Entry) (listing, error) {
 			}
 
 			buf := state.ensureBuf(&w.fs.vbr)
-			if err := w.fs.vbr.readClusterInto(cluster, buf); err != nil {
+			n, err := w.fs.vbr.readClusterTail(cluster, buf)
+			if err != nil && !imageEnded(err) {
 				return listing{}, err
 			}
-			read++
-			if parser.parseDirChunk(cluster, buf, &entries) {
-				return listing{entries: entries}, nil
+			if n > 0 {
+				read++
+				// Only whole records: a torn final record must not read as the
+				// end-of-directory marker.
+				if parser.parseDirChunk(cluster, wholeRecords(buf[:n]), &entries) {
+					return listing{entries: entries}, nil
+				}
+			}
+			if err != nil {
+				// The image ended inside this directory. With nothing read
+				// that is a read error, as it always was; after something was
+				// read, it is the same cut a live directory gets.
+				if read == 0 {
+					return listing{}, err
+				}
+				return listing{entries: entries, cut: err}, nil
 			}
 		}
 	}

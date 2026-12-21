@@ -297,15 +297,22 @@ type skipRecord struct {
 // collectWalkAndSkips runs a walk whose OnSkip records every call. It also checks
 // the ordering OnSkip promises: a skip names the entry the walk callback was handed
 // immediately before it, so nothing is ever reported skipped that was not first
-// reported.
+// reported. A dropped entry set is the exception, since the callback never had it:
+// it names the directory that held it instead, which is either the root - reported
+// before any root entry - or the directory the callback was handed last.
 func collectWalkAndSkips(t *testing.T, fs *libxfat.ExFAT, opts libxfat.WalkOptions) ([]walkRecord, []skipRecord) {
 	t.Helper()
 
 	var seen []walkRecord
 	var skips []skipRecord
 	opts.OnSkip = func(path string, entry libxfat.Entry, reason libxfat.SkipReason, err error) error {
-		if len(seen) == 0 || seen[len(seen)-1].path != path {
-			t.Errorf("OnSkip(%q) was not preceded by the walk callback for the same path", path)
+		switch {
+		case reason == libxfat.SkipEntrySetDropped && path == "/":
+			if len(seen) != 0 {
+				t.Errorf("the root's dropped set at slot %d was reported after %q", entry.EntrySlotIndex(), seen[len(seen)-1].path)
+			}
+		case len(seen) == 0 || seen[len(seen)-1].path != path:
+			t.Errorf("OnSkip(%q, %s) was not preceded by the walk callback for the same path", path, reason)
 		}
 		skips = append(skips, skipRecord{path, entry, reason, err})
 		return nil
@@ -529,34 +536,17 @@ func TestWalkStopOnReadErrorStillAborts(t *testing.T) {
 		if !errors.Is(err, libxfat.ErrBadCluster) {
 			t.Errorf("OnSkip set %v: WalkWithOptions = %v, want ErrBadCluster", withOnSkip, err)
 		}
+		// Since v1.5.0 the read's own error arrives inside a SkipError that names
+		// the directory, which the bare error never did.
+		var skipErr *libxfat.SkipError
+		if !errors.As(err, &skipErr) || skipErr.Path != "/baddir" || skipErr.Reason != libxfat.SkipReadError {
+			t.Errorf("OnSkip set %v: %v is not a SkipError for /baddir's read error", withOnSkip, err)
+		}
 		if calls != 0 {
 			t.Errorf("OnSkip ran %d times; an aborted walk skipped nothing", calls)
 		}
 		if last := got[len(got)-1]; last != "/baddir" {
 			t.Errorf("OnSkip set %v: the walk continued past the abort to %q", withOnSkip, last)
 		}
-	}
-}
-
-// TestWalkOnSkipBlankNameDoesNotAbort pins the one read-error skip StopOnReadError
-// does not turn into an abort. ReadDir has never treated a blank-named directory
-// as a failure, so a walk never stopped on one; OnSkip adds the report without
-// changing that.
-func TestWalkOnSkipBlankNameDoesNotAbort(t *testing.T) {
-	image := buildSkipImage(t)
-	// Mend /baddir's chain, so the blank-named directory is the first skip.
-	fat := sfFatOffsetSector * sfSectorSize
-	binary.LittleEndian.PutUint32(image[fat+skBad*4:fat+skBad*4+4], 0xffffffff)
-	fs := openSkipImage(t, image)
-
-	records, skips := collectWalkAndSkips(t, fs, libxfat.WalkOptions{StopOnReadError: true})
-
-	blank := skipFor(t, skips, "/"+skBlankName)
-	if blank.reason != libxfat.SkipReadError || !errors.Is(blank.err, libxfat.ErrInvalidEntry) {
-		t.Errorf("blank-named directory: reason %q, error %v; want %q wrapping ErrInvalidEntry",
-			blank.reason, blank.err, libxfat.SkipReadError)
-	}
-	if !slices.Contains(walkPaths(records), "/after.txt") {
-		t.Errorf("StopOnReadError aborted on the blank-named directory; walked %q", walkPaths(records))
 	}
 }

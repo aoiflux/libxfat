@@ -3,6 +3,7 @@ package libxfat
 import (
 	"errors"
 	"fmt"
+	"io"
 )
 
 var errStopClusterWalk = errors.New("stop cluster walk")
@@ -36,6 +37,44 @@ func (v *VBR) readClusterInto(cluster uint32, buf []byte) error {
 	return v.readAt(buf, offset)
 }
 
+// readClusterTail is readClusterInto for a reader that can use part of a cluster:
+// a directory, whose records stay records however few of them survive.
+//
+// Where the image ends inside the cluster, readClusterInto refuses the whole of it
+// with io.ErrUnexpectedEOF. This fills the part the image does hold and returns
+// its length alongside that same error, so a caller learns both what it has and
+// that it is not everything. On success the length is the whole buffer.
+func (v *VBR) readClusterTail(cluster uint32, buf []byte) (int, error) {
+	err := v.readClusterInto(cluster, buf)
+	if err == nil {
+		return len(buf), nil
+	}
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		return 0, err
+	}
+	// readClusterInto has already checked the cluster and its offset.
+	offset, _ := safeInt64(v.getClusterOffset(cluster))
+	n, rerr := v.readSome(buf, offset)
+	if rerr != nil && !isEOF(rerr) {
+		return 0, rerr
+	}
+	return n, io.ErrUnexpectedEOF
+}
+
+// visitClusterTail reads cluster into buf and hands it to visitor, including the
+// readable part of a cluster the image ends inside, before returning the error
+// that says it was only part. A visitor that wanted every byte gets the error
+// regardless, so handing it the prefix costs it nothing.
+func (v *VBR) visitClusterTail(cluster uint32, buf []byte, visitor func(cluster uint32, data []byte) error) error {
+	n, err := v.readClusterTail(cluster, buf)
+	if n > 0 {
+		if verr := visitor(cluster, buf[:n]); verr != nil {
+			return verr
+		}
+	}
+	return err
+}
+
 // acquireVisit takes per-walk scratch from the pool, or builds it on first use.
 // The returned state is exclusively the caller's until it is released.
 func (v *VBR) acquireVisit() *visitState {
@@ -67,10 +106,7 @@ func (v *VBR) visitContiguousClusters(start uint32, count uint64, visitor func(c
 	buf := state.ensureBuf(v)
 	cluster := start
 	for i := uint64(0); i < count; i++ {
-		if err := v.readClusterInto(cluster, buf); err != nil {
-			return err
-		}
-		if err := visitor(cluster, buf); err != nil {
+		if err := v.visitClusterTail(cluster, buf, visitor); err != nil {
 			return err
 		}
 		cluster++
@@ -91,7 +127,9 @@ func (v *VBR) visitContiguousClusters(start uint32, count uint64, visitor func(c
 // The set of clusters the visitor sees before a failure is also unchanged. A
 // cluster is emitted as part of a run before its own FAT entry is read, exactly
 // as the previous implementation visited a cluster before looking up its
-// successor; only the order of the underlying reads differs.
+// successor; only the order of the underlying reads differs. The one addition is
+// a cluster the image ends inside: the visitor is handed the part that exists
+// before the io.ErrUnexpectedEOF is returned. See visitClusterTail.
 func (v *VBR) visitFatChain(start uint32, visitor func(cluster uint32, data []byte) error) error {
 	state := v.acquireVisit()
 	defer v.releaseVisit(state)
@@ -100,11 +138,7 @@ func (v *VBR) visitFatChain(start uint32, visitor func(cluster uint32, data []by
 		func(run chainRun) error {
 			buf := state.ensureBuf(v)
 			for i := uint32(0); i < run.count; i++ {
-				cluster := run.start + i
-				if err := v.readClusterInto(cluster, buf); err != nil {
-					return err
-				}
-				if err := visitor(cluster, buf); err != nil {
+				if err := v.visitClusterTail(run.start+i, buf, visitor); err != nil {
 					return err
 				}
 			}

@@ -2,8 +2,12 @@ package test
 
 import (
 	"bytes"
+	"context"
+	"slices"
 	"sync"
 	"testing"
+
+	"github.com/aoiflux/libxfat"
 )
 
 // TestConcurrentVolumeUse is the acceptance gate for moving parse state off the
@@ -78,6 +82,52 @@ func TestConcurrentVolumeUse(t *testing.T) {
 				errs <- "VerifyNameHash: " + err.Error()
 			}
 		}(i)
+	}
+
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
+	}
+}
+
+// TestConcurrentWalksKeepTheirOwnSkips holds OnSkip to being per walk. Everything a
+// walk learns about what it could not deliver - the dropped entry sets a parse
+// found, the skips it reported - lives in that walk's own state, so several walks
+// of one volume, each with its own callback, must each hear exactly what a walk on
+// its own would. Run under -race.
+func TestConcurrentWalksKeepTheirOwnSkips(t *testing.T) {
+	image, _ := buildDropImage(t)
+	fs := openDropImage(t, image, false)
+
+	wantRecords, wantSkips := collectWalkAndSkips(t, fs, libxfat.WalkOptions{})
+	want := append(walkPaths(wantRecords), skipPaths(wantSkips)...)
+
+	const goroutines = 8
+	var wg sync.WaitGroup
+	errs := make(chan string, goroutines)
+
+	for range goroutines {
+		wg.Go(func() {
+			var got []string
+			var skips []string
+			err := fs.WalkWithOptions(context.Background(), libxfat.WalkOptions{
+				OnSkip: func(path string, _ libxfat.Entry, reason libxfat.SkipReason, _ error) error {
+					skips = append(skips, string(reason)+" "+path)
+					return nil
+				},
+			}, func(path string, _ uint32, _ libxfat.Entry) error {
+				got = append(got, path)
+				return nil
+			})
+			if err != nil {
+				errs <- "WalkWithOptions: " + err.Error()
+				return
+			}
+			if !slices.Equal(append(got, skips...), want) {
+				errs <- "a concurrent walk heard a different set of entries or skips than a walk on its own"
+			}
+		})
 	}
 
 	wg.Wait()

@@ -1,5 +1,10 @@
 package libxfat
 
+import (
+	"errors"
+	"fmt"
+)
+
 // Helpers and validators for exFAT directory entries (32-byte records).
 // These mirror parts of the robust checks done in the SleuthKit C++ code,
 // adapted to the fields/structure available in this Go library.
@@ -93,47 +98,48 @@ func (v *VBR) validateUpcaseTableDentry(rec []byte) bool {
 	return true
 }
 
-// validateFileDentry does a basic check of FILE entry.
-func (v *VBR) validateFileDentry(rec []byte) bool {
+// maxFileSecondaryCount is the most secondary entries a file entry set can have:
+// one stream extension and the 17 name records a 255-unit name needs.
+const maxFileSecondaryCount = 18
+
+// fileDentryProblem does a basic check of a file entry: nil for one the parser
+// can assemble a set from, and otherwise what is wrong with it. It returns a
+// reason rather than a verdict so that a set refused here can be reported, not
+// only discarded.
+func (v *VBR) fileDentryProblem(rec []byte) error {
 	if len(rec) < EXFAT_DIRRECORD_SIZE {
-		return false
+		return errors.New("file entry is shorter than a directory record")
 	}
 	if entryTypeNormal(rec[0]) != (EXFAT_DIRRECORD_FILEDIR & 0x7F) {
-		return false
+		return fmt.Errorf("record %#02x is not a file entry", rec[0])
 	}
 	sc := int(rec[1]) // secondary entries count
-	if sc < 1 || sc > 18 {
-		return false
+	if sc < 1 || sc > maxFileSecondaryCount {
+		return fmt.Errorf("SecondaryCount %d is outside 1..%d", sc, maxFileSecondaryCount)
 	}
-	return true
+	return nil
 }
 
-// validateFileStreamDentry checks data length and first cluster are sensible.
-func (v *VBR) validateFileStreamDentry(rec []byte) bool {
+// fileStreamDentryProblem checks that a stream extension's data length and first
+// cluster are sensible, returning what is wrong with them for the same reason
+// fileDentryProblem does.
+func (v *VBR) fileStreamDentryProblem(rec []byte) error {
 	if len(rec) < EXFAT_DIRRECORD_SIZE {
-		return false
+		return errors.New("stream extension is shorter than a directory record")
 	}
 	if entryTypeNormal(rec[0]) != (EXFAT_DIRRECORD_STREAM_EXT & 0x7F) {
-		return false
+		return fmt.Errorf("record %#02x is not a stream extension", rec[0])
 	}
 	dataLen := unpackLELongLong(rec[24:32])
 	heapBytes := uint64(v.nbClusters) * v.clusterSize
 	if dataLen > heapBytes {
-		return false
+		return fmt.Errorf("stream extension DataLength %d exceeds the %d-byte cluster heap", dataLen, heapBytes)
 	}
 	if dataLen > 0 {
 		firstClust := unpackLELong(rec[20:24])
 		if firstClust < 2 || uint64(firstClust) > uint64(v.nbClusters)+1 {
-			return false
+			return fmt.Errorf("stream extension FirstCluster %d is outside the cluster heap", firstClust)
 		}
 	}
-	return true
-}
-
-// validateFileNameDentry ensures type is a filename entry.
-func (v *VBR) validateFileNameDentry(rec []byte) bool {
-	if len(rec) < EXFAT_DIRRECORD_SIZE {
-		return false
-	}
-	return entryTypeNormal(rec[0]) == (EXFAT_DIRRECORD_FILENAME_EXT & 0x7F)
+	return nil
 }

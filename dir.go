@@ -306,20 +306,27 @@ func (e *ExFAT) ReadDir(entry Entry) ([]Entry, error) {
 	if entry.NonParsable() {
 		return nil, nil
 	}
-	entries, _, err := e.readDirEntries(entry)
+	got, err := e.readDirEntries(entry)
 	if err != nil && !isEOF(err) {
 		return nil, err
 	}
-	return entries, err
+	return got.entries, err
 }
 
 func (e *ExFAT) ReadRootDir() ([]Entry, error) {
-	entries, err := e.readRootDirEntries()
+	entries, _, err := e.readRootDir()
+	return entries, err
+}
+
+// readRootDir is ReadRootDir with the live entry sets the parse could not
+// assemble, for a walk to report.
+func (e *ExFAT) readRootDir() ([]Entry, []droppedSet, error) {
+	entries, dropped, err := e.readRootDirEntries()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	entries = append(entries, e.createVirtualEntries()...)
-	return entries, nil
+	return entries, dropped, nil
 }
 
 // RecoverDeletedEntries scans unallocated clusters and attempts to parse
@@ -464,48 +471,85 @@ func (e *ExFAT) ClusterOffset(cluster uint32) (uint64, error) {
 	return e.vbr.getClusterOffset(cluster), nil
 }
 
-// readDirEntries parses a directory's records. The boolean reports that the
-// end-of-directory record was reached, which is what tells a read cut short by
-// the end of the image from one that had already found everything.
-func (e *ExFAT) readDirEntries(entry Entry) ([]Entry, bool, error) {
-	var entries []Entry
-	done := false
+// dirRead is what readDirEntries learned about one directory.
+type dirRead struct {
+	entries []Entry
+	// complete reports that the end-of-directory record was reached, which is
+	// what tells a read cut short by the end of the image from one that had
+	// already found everything.
+	complete bool
+	// short is set when the read ended without error and without reaching the
+	// end-of-directory record, before the directory's DataLength was covered:
+	// its FAT chain reached an end-of-chain marker early. The FAT calls that
+	// chain whole, so nothing else would say the records past it were never read.
+	short error
+	// dropped are the live entry sets the parse could not assemble.
+	dropped []droppedSet
+}
+
+// wholeRecords trims a chunk to the directory records it holds completely. A
+// chunk the image ended inside can stop partway through a record, and a torn
+// record would otherwise read as the end of the directory.
+func wholeRecords(chunk []byte) []byte {
+	return chunk[:len(chunk)/EXFAT_DIRRECORD_SIZE*EXFAT_DIRRECORD_SIZE]
+}
+
+// readDirEntries parses a directory's records.
+func (e *ExFAT) readDirEntries(entry Entry) (dirRead, error) {
+	var got dirRead
+	var visited uint64
 	parser := newDirParser(&e.vbr, e.optimistic, e.rejectChecksumMismatch)
 	parser.inDirectory(entry.entryCluster)
+	parser.recordDrops = true
 	err := e.vbr.visitEntryData(entry, func(cluster uint32, chunk []byte) error {
-		if done {
+		if got.complete {
 			return nil
 		}
-		if parser.parseDirChunk(cluster, chunk, &entries) {
-			done = true
+		visited += uint64(len(chunk))
+		if parser.parseDirChunk(cluster, wholeRecords(chunk), &got.entries) {
+			got.complete = true
 		}
 		return nil
 	})
+	if !got.complete {
+		parser.endOfData()
+		// A contiguous directory is read by its size, so only a chain can end
+		// before the size does.
+		if err == nil && !entry.IsContiguous() && visited < entry.dataLen {
+			got.short = fmt.Errorf("%w: directory chain covers %d of %d bytes",
+				ErrTruncatedChain, visited, entry.dataLen)
+		}
+	}
+	got.dropped = parser.dropped
 	// parser.out is deliberately dropped. The volume label and the $BitMap and
 	// $UpCase streams are root-directory records; a record claiming to be one of
 	// them in a subdirectory is malformed, and acting on it would let any
 	// directory on the volume redefine the volume.
-	return entries, done, err
+	return got, err
 }
 
-func (e *ExFAT) readRootDirEntries() ([]Entry, error) {
+func (e *ExFAT) readRootDirEntries() ([]Entry, []droppedSet, error) {
 	var entries []Entry
 	done := false
 	parser := newDirParser(&e.vbr, e.optimistic, e.rejectChecksumMismatch)
 	parser.inDirectory(e.vbr.rootDirCluster)
+	parser.recordDrops = true
 	err := e.vbr.visitFatChain(e.vbr.rootDirCluster, func(cluster uint32, chunk []byte) error {
 		if done {
 			return nil
 		}
-		if parser.parseDirChunk(cluster, chunk, &entries) {
+		if parser.parseDirChunk(cluster, wholeRecords(chunk), &entries) {
 			done = true
 		}
 		return nil
 	})
+	if !done {
+		parser.endOfData()
+	}
 	// The root directory is the only place the volume's own records legitimately
 	// live, so it is the only parse whose outputs are published.
 	e.publish(parser.out)
-	return entries, err
+	return entries, parser.dropped, err
 }
 
 // createVirtualEntries creates virtual/special entries representing filesystem metadata

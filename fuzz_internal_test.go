@@ -185,6 +185,21 @@ func FuzzWalk(f *testing.F) {
 			IncludeRecovered:          includeRecovered,
 			MaxDepth:                  int(maxDepth),
 			OnSkip: func(path string, e Entry, reason SkipReason, err error) error {
+				// A dropped set was never handed to the callback, so it cannot
+				// follow its own; it names the directory that held it instead -
+				// the root before anything else, or the directory just reported.
+				if reason == SkipEntrySetDropped {
+					if !errors.Is(err, ErrEntrySetDropped) {
+						t.Fatalf("%s: dropped set reported with %v, not ErrEntrySetDropped", path, err)
+					}
+					if path != last && (path != "/" || last != "") {
+						t.Fatalf("dropped set reported under %q, which is neither the root nor the last directory %q", path, last)
+					}
+					if e.IsDeleted() {
+						t.Fatalf("%s: a deleted set was reported dropped", path)
+					}
+					return nil
+				}
 				switch reason {
 				case SkipReadError, SkipPartialRead:
 					if err == nil {

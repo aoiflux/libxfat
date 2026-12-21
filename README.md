@@ -12,8 +12,9 @@ The library is read-oriented. It does not create or modify exFAT volumes.
   be layered directly over a decoded EWF/VHD device or a partition reader.
 - Walk the whole tree in one cancellable pass, with paths, parent identity and a
   cycle guard — and no filter hiding fragmented files. `WalkOptions.OnSkip`
-  reports every directory the walk could not descend into or read only in part,
-  and why.
+  reports everything a walk could not deliver - a directory not entered or read
+  only in part, an entry set that would not parse - and why, and
+  `StopOnReadError` makes a walk all or nothing.
 - Map any file to absolute byte ranges without reading its content, with the
   provenance of every range reported rather than assumed.
 - Read file content in memory through `io.ReaderAt`, `io.Reader` or
@@ -388,24 +389,52 @@ filtered on fragmentation. `WalkOptions` opts into deleted records
 (`DescendDeletedDirectories`), and into the free-space sweep
 (`IncludeRecovered`), which reports its carvings under `RecoveredPath`.
 
-A directory the walk reports but does not descend into - unreadable, on the depth
-limit, already walked, naming a cluster outside the heap, or deleted with its
-cluster taken again - otherwise looks exactly like an empty one, and one it could
-read only part of looks complete. Set `OnSkip` to hear about each, with a
-`SkipReason` (`SkipReadError`, `SkipDepthLimit`, `SkipRevisit`,
-`SkipInvalidCluster`, `SkipDeletedUnrecoverable`, `SkipPartialRead`) and, for a
-failed or partial read, the error. The first five match the sibling `libfat`;
-`SkipPartialRead` is exFAT's own. With `IncludeRecovered`, `OnRecoveredScan`
-receives the sweep's `RecoveredScanResult`, whose `Truncated` says part of the
-heap was never swept.
+A walk can lose part of a volume in three ways. It can report a directory but not
+descend into it: the directory is unreadable, on the depth limit, already walked,
+naming a cluster outside the heap, or deleted with its cluster taken again. It
+can read only part of a directory. Or it can find a live entry set it cannot
+assemble into an entry. Each otherwise looks like nothing at all: an empty
+directory, a complete one, a file that was never there.
+
+`OnSkip` hears about every one, exactly once, with the path, the entry, a
+`SkipReason` and the error behind it:
+
+| Reason | Meaning | Children delivered |
+|---|---|---|
+| `SkipReadError` | the directory could not be read | none |
+| `SkipDepthLimit` | the directory sits on `MaxDepth` | none |
+| `SkipRevisit` | its first cluster was already walked: a cycle or cross-link | under the first path |
+| `SkipInvalidCluster` | its first cluster is outside the heap | none |
+| `SkipDeletedUnrecoverable` | deleted, and its first cluster is in use again | none |
+| `SkipPartialRead` | read only in part; the error says what cut it short | those read before the cut |
+| `SkipEntrySetDropped` | a live entry set would not parse; the path is its directory | all but that set |
+
+The first five match the sibling `libfat`; the last two are exFAT's own. With
+`IncludeRecovered`, `OnRecoveredScan` receives the sweep's `RecoveredScanResult`,
+whose `Truncated` says part of the heap was never swept.
 
 ```go
 err := fs.WalkWithOptions(ctx, libxfat.WalkOptions{
 	OnSkip: func(path string, e libxfat.Entry, reason libxfat.SkipReason, err error) error {
-		log.Printf("not descended: %s (%s): %v", path, reason, err)
+		log.Printf("not delivered: %s (%s): %v", path, reason, err)
 		return nil
 	},
 }, fn)
+```
+
+For all or nothing, set `StopOnReadError`. The walk then either delivers every
+live entry it reaches, or stops at the first it cannot deliver and returns a
+`*SkipError` naming it. What a valid volume produces or the caller asked for -
+`SkipRevisit`, `SkipDepthLimit` under a `MaxDepth` you set,
+`SkipDeletedUnrecoverable`, and a deleted directory's partial read or missing
+cluster - is reported to `OnSkip` and does not stop it.
+
+```go
+err := fs.WalkWithOptions(ctx, libxfat.WalkOptions{StopOnReadError: true}, fn)
+var skip *libxfat.SkipError
+if errors.As(err, &skip) { // errors.Is(err, libxfat.ErrWalkIncomplete) holds too
+	log.Fatalf("refusing an incomplete walk: %s (%s): %v", skip.Path, skip.Reason, skip.Err)
+}
 ```
 
 ### Read File Content
@@ -693,6 +722,8 @@ The repository includes both package-level tests and higher-level tests under
 - Equivalence between the `*os.File` and `io.ReaderAt` paths.
 - Partition-relative and 4096-byte-sector volumes.
 - Timestamp decoding, including UTC offsets and malformed dates.
+- Walk completeness: every way a walk can lose part of a damaged volume is
+  reported to `OnSkip` once, and refused under `StopOnReadError`.
 
 Concurrency is worth checking too, since several volumes may share one reader:
 
@@ -708,6 +739,14 @@ Three targets cover the parsers that walk attacker-controlled lengths and counts
 go test -fuzz FuzzParseVBRData -fuzztime 60s .
 go test -fuzz FuzzParseDirChunk -fuzztime 60s .
 go test -fuzz FuzzOpen -fuzztime 60s .
+```
+
+One more holds the walk to its contract. It damages a volume in ways the library
+can detect and checks that a walk returning nil either delivered everything or,
+without `StopOnReadError`, called `OnSkip`:
+
+```bash
+go test -fuzz FuzzWalkNeverLosesSilently -fuzztime 60s -fuzzminimizetime 5s ./tests/
 ```
 
 ### Real Images

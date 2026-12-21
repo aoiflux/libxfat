@@ -1,5 +1,10 @@
 package libxfat
 
+import (
+	"errors"
+	"fmt"
+)
+
 // dirParser is the state of one directory parse.
 //
 // It exists so that *ExFAT carries no mutable parse state, which is what lets two
@@ -38,6 +43,21 @@ type dirParser struct {
 	nameBytes        []byte
 	setInUse         bool
 	sawStream        bool
+	sawName          bool
+	// streamProblem says why the set's stream extension was refused, and
+	// setProblem why the set as a whole cannot become an entry. Both are noted as
+	// the offending record is read and acted on only when the set's last
+	// secondary arrives, so a set is always consumed whole and the records after
+	// it are never mistaken for its continuation.
+	streamProblem error
+	setProblem    error
+
+	// recordDrops makes the parser keep an account of the live entry sets it
+	// could not assemble, in dropped, for a caller that reports them. It is off
+	// for the free-space carver, which reads records nothing reaches any more and
+	// would otherwise accumulate an account of every damaged one on the volume.
+	recordDrops bool
+	dropped     []droppedSet
 
 	// Where the bytes being parsed live, so that an entry can carry its own
 	// address rather than leaving the caller to reconstruct one.
@@ -56,6 +76,26 @@ type dirParser struct {
 	// one entry.
 	out parseOutputs
 }
+
+// droppedSet is a live file entry set the parser found but could not assemble
+// into an entry. entry is what was assembled before the set died - always its
+// address, and its stream and name when those records were read - and err wraps
+// ErrEntrySetDropped with the reason.
+type droppedSet struct {
+	entry Entry
+	err   error
+}
+
+// Bits of an entry's type byte, section 6.2.1 of the specification, beyond the
+// in-use bit entryInUse tests.
+const (
+	// entryTypeSecondary is TypeCategory: set for a secondary entry, which
+	// belongs to the set its primary opened, and clear for a primary.
+	entryTypeSecondary = 0x40
+	// entryTypeBenign is TypeImportance: set for an entry an implementation that
+	// does not recognise it may skip, and clear for one it must not.
+	entryTypeBenign = 0x20
+)
 
 // unlocatedChunk is what a caller passes for a chunk it cannot place on the
 // image - a hand-built test fixture, or a buffer assembled from somewhere other
@@ -152,6 +192,9 @@ func (p *dirParser) resetSetAssembly() {
 	p.nameUnits = p.nameUnits[:0]
 	p.setInUse = false
 	p.sawStream = false
+	p.sawName = false
+	p.streamProblem = nil
+	p.setProblem = nil
 }
 
 // beginEntrySet starts assembling a new file entry set from its primary record.
@@ -169,12 +212,184 @@ func (p *dirParser) beginEntrySet(rec dirRecordView) {
 	p.expectedChecksum = uint16(rec.byteAt(2)) | (uint16(rec.byteAt(3)) << 8)
 }
 
-// secondaryBelongsToSet reports whether a secondary record's allocation state
-// agrees with the primary that opened the set. Type validation masks off the
-// in-use bit, so without this a 0x41 name record would be accepted into an
-// allocated 0x85 set, splicing a deleted name onto a live file.
-func (p *dirParser) secondaryBelongsToSet(rec dirRecordView) bool {
-	return p.entryState == ENTRY_STATE_85_SEEN && entryInUse(rec.typeByte()) == p.setInUse
+// setOpen reports whether a file entry set has been begun and has neither
+// finished nor been abandoned.
+func (p *dirParser) setOpen() bool {
+	return p.entryState == ENTRY_STATE_85_SEEN
+}
+
+// takeSetRecord applies the record under the cursor, whose type is p.dirtype, to
+// file entry set assembly, and reports whether it was a set's record. A record it
+// does not take is the caller's to interpret.
+//
+// While a set is open, every secondary record with the set's allocation state is
+// the set's, whatever its type: SecondaryCount counts them all, and the checksum
+// covers them all. Counting only the stream and name records meant a set carrying
+// a vendor extension never finished, and a valid file vanished.
+//
+// A secondary whose allocation state disagrees with the set's is not taken into
+// it. Type validation masks off the in-use bit, so accepting one would splice a
+// deleted name onto a live file; instead a live set it interrupts is abandoned,
+// since it can no longer complete. A deleted set is left open, as it always was:
+// deleted residue is routinely interleaved with what replaced it.
+//
+// Any primary record cuts an open set off, because a set's records are
+// contiguous. That includes a file entry the validator refuses, which used to
+// leave the earlier set open to collect the refused set's secondaries.
+func (p *dirParser) takeSetRecord(rec dirRecordView, entries *[]Entry) bool {
+	t := p.dirtype
+	if p.setOpen() {
+		if t&entryTypeSecondary != 0 {
+			if entryInUse(t) == p.setInUse {
+				p.consumeSecondary(rec, entries)
+			} else if p.setInUse {
+				p.abandonSet(fmt.Errorf("secondary entry %#02x does not match the set's allocation state", t))
+			}
+			return true
+		}
+		p.cutOff(fmt.Sprintf("a %#02x record", t))
+	}
+
+	switch t & 0x7f {
+	case EXFAT_DIRRECORD_DEL_FILEDIR:
+		p.beginEntrySet(rec)
+		// Begun before it is judged, so that a refused live set is reported with
+		// its address and its primary's fields rather than lost.
+		if problem := p.v.fileDentryProblem(rec.data); problem != nil {
+			p.abandonSet(problem)
+		}
+		return true
+	case EXFAT_DIRRECORD_DEL_STREAM_EXT, EXFAT_DIRRECORD_DEL_FILENAME_EXT:
+		// A stray: slack, residue of a longer set, or the secondaries of a
+		// primary that was refused. Folding one into nothing is all there is to
+		// do; above all it must not be prepended to the next set.
+		return true
+	}
+	return false
+}
+
+// consumeSecondary folds one of the open set's secondaries into it, and completes
+// the set when it is the last one SecondaryCount promised.
+func (p *dirParser) consumeSecondary(rec dirRecordView, entries *[]Entry) {
+	p.setChecksum = exfatDirSetChecksumAdd(p.setChecksum, rec.data, false)
+
+	switch p.dirtype & 0x7f {
+	case EXFAT_DIRRECORD_DEL_STREAM_EXT:
+		switch {
+		case p.sawStream || p.streamProblem != nil:
+			p.noteSetProblem(errors.New("second stream extension"))
+		default:
+			if problem := p.v.fileStreamDentryProblem(rec.data); problem != nil {
+				p.streamProblem = problem
+				break
+			}
+			p.populateDirRecordStreamSeen(rec)
+			p.expectedNameLen = int(p.entry.nameLen)
+			p.sawStream = true
+		}
+	case EXFAT_DIRRECORD_DEL_FILENAME_EXT:
+		p.nameUnits = appendUTF16LEUnits(p.nameUnits, rec.bytes(2, EXFAT_DIRRECORD_SIZE), 15)
+		p.sawName = true
+	default:
+		// A benign secondary - a vendor extension or allocation - may be passed
+		// over by a reader that does not know it. A critical one may not: the
+		// set means something this parser cannot tell, and guessing would be
+		// worse than refusing.
+		if p.dirtype&entryTypeBenign == 0 {
+			p.noteSetProblem(fmt.Errorf("unrecognised critical secondary entry %#02x", p.dirtype))
+		}
+	}
+
+	p.remainingSC--
+	if p.remainingSC == 0 {
+		p.completeSet(entries)
+	}
+}
+
+// noteSetProblem records why the open set cannot become an entry. The first
+// reason is kept; it is the one nearest the damage.
+func (p *dirParser) noteSetProblem(err error) {
+	if p.setProblem == nil {
+		p.setProblem = err
+	}
+}
+
+// completeSet ends the open set once its last secondary has been read.
+func (p *dirParser) completeSet(entries *[]Entry) {
+	switch {
+	case p.setProblem != nil:
+		p.abandonSet(p.setProblem)
+	case !p.sawStream:
+		// A set with no stream extension has no cluster, no length and no name
+		// length; emitting it would invent a file that is not there.
+		cause := p.streamProblem
+		if cause == nil {
+			cause = errors.New("no stream extension")
+		}
+		p.abandonSet(cause)
+	case !p.sawName:
+		p.abandonSet(errors.New("no file name entry"))
+	default:
+		p.finishEntrySet(entries)
+	}
+}
+
+// cutOff abandons an open set because something other than its own secondaries
+// arrived before the last of them: by names what.
+func (p *dirParser) cutOff(by string) {
+	if !p.setOpen() {
+		return
+	}
+	p.abandonSet(fmt.Errorf("set cut off after %d of %d secondary entries by %s",
+		p.expectedSC-p.remainingSC, p.expectedSC, by))
+}
+
+// endOfData tells the parser the directory's records are exhausted without an
+// end-of-directory record, which is legal for a directory that fills its
+// allocation and is the end of whatever set is still open.
+func (p *dirParser) endOfData() {
+	p.cutOff("the end of the directory's data")
+}
+
+// abandonSet closes the open set without yielding an entry, recording it first if
+// it was live. Every way a set can fail to become an entry ends here or in
+// finishEntrySet's checksum refusal, which is what makes the account complete.
+func (p *dirParser) abandonSet(cause error) {
+	if p.setOpen() {
+		p.entry.name = p.assembleName()
+		p.entry.rawName = p.entry.name
+		p.recordDrop(p.entry, cause)
+	}
+	p.clearParsedEntry()
+}
+
+// recordDrop adds entry to the account of dropped live sets, if one is kept. A
+// deleted set that does not reassemble is not recorded: a healthy volume is full
+// of them, half overwritten by whatever replaced them, and none was a live entry.
+func (p *dirParser) recordDrop(entry Entry, cause error) {
+	if !p.recordDrops || !p.setInUse {
+		return
+	}
+	p.dropped = append(p.dropped, droppedSet{
+		entry: entry,
+		err:   fmt.Errorf("%w: slot %d: %w", ErrEntrySetDropped, entry.entrySlotIndex, cause),
+	})
+}
+
+// assembleName decodes the name records read so far.
+//
+// Name records are fixed at 15 code units each, so the last one is padded past
+// the end of the name. A formatter zeroes that padding, but a record reused by a
+// later, shorter name need not: NameLength is what says where the name actually
+// stops, and without this the residue is read as part of it.
+func (p *dirParser) assembleName() string {
+	if p.expectedNameLen > 0 && len(p.nameUnits) > p.expectedNameLen {
+		p.nameUnits = p.nameUnits[:p.expectedNameLen]
+	}
+	// Decoded through a buffer the parser owns, so the name costs the one
+	// allocation the caller keeps and nothing else.
+	p.nameBytes = appendUTF16AsUTF8(p.nameBytes[:0], dropNULs(p.nameUnits))
+	return string(p.nameBytes)
 }
 
 // finishEntrySet completes the pending entry set and appends it to entries.
@@ -185,22 +400,10 @@ func (p *dirParser) secondaryBelongsToSet(rec dirRecordView) bool {
 // used to do in strict mode, silently rendering every entry on the volume
 // nameless and every directory unreadable.
 func (p *dirParser) finishEntrySet(entries *[]Entry) {
-	// Name records are fixed at 15 code units each, so the last one is padded
-	// past the end of the name. A formatter zeroes that padding, but a record
-	// reused by a later, shorter name need not: NameLength is what says where
-	// the name actually stops, and without this the residue is read as part of
-	// it.
-	if p.expectedNameLen > 0 && len(p.nameUnits) > p.expectedNameLen {
-		p.nameUnits = p.nameUnits[:p.expectedNameLen]
-	}
-
 	checked := !p.optimistic
 	verified := p.expectedChecksum == p.setChecksum
 
-	// Decoded through a buffer the parser owns, so the name costs the one
-	// allocation the caller keeps and nothing else.
-	p.nameBytes = appendUTF16AsUTF8(p.nameBytes[:0], dropNULs(p.nameUnits))
-	name := string(p.nameBytes)
+	name := p.assembleName()
 	p.entry.rawName = name
 
 	// A set whose name records are empty or all NUL leaves nothing to call the
@@ -220,8 +423,12 @@ func (p *dirParser) finishEntrySet(entries *[]Entry) {
 	p.entry.expectedSetChecksum = p.expectedChecksum
 	p.entry.computedSetChecksum = p.setChecksum
 
-	drop := checked && !verified && p.rejectChecksumMismatch
-	if !drop {
+	// The caller asked for a set that does not verify to be withheld. Withheld is
+	// not the same as never there, so it is recorded as dropped, with the
+	// mismatch as the reason.
+	if checked && !verified && p.rejectChecksumMismatch {
+		p.recordDrop(p.entry, p.entry.NameChecksumError())
+	} else {
 		*entries = append(*entries, p.entry)
 	}
 
@@ -267,55 +474,16 @@ func (p *dirParser) parseDeletedDirEntries(cluster uint32, clusterdata []byte) [
 		p.offset = offset
 		p.dirtype = rec.typeByte()
 
+		// An unused slot in free space is not the end of anything: carving reads
+		// whole clusters, so it ends the set in progress and moves on.
 		if p.dirtype == 0 {
 			p.clearParsedEntry()
 			continue
 		}
 
-		if (p.dirtype & 0x7f) == EXFAT_DIRRECORD_DEL_FILEDIR {
-			p.clearParsedEntry()
-			if p.v.validateFileDentry(rec.data) {
-				p.beginEntrySet(rec)
-			}
-			continue
-		}
-
-		if (p.dirtype&0x7f) == EXFAT_DIRRECORD_DEL_STREAM_EXT && p.secondaryBelongsToSet(rec) {
-			if !p.sawStream && p.v.validateFileStreamDentry(rec.data) {
-				p.setChecksum = exfatDirSetChecksumAdd(p.setChecksum, rec.data, false)
-				p.populateDirRecordStreamSeen(rec)
-				p.expectedNameLen = int(p.entry.nameLen)
-				p.sawStream = true
-			}
-			continue
-		}
-
-		if (p.dirtype&0x7f) == EXFAT_DIRRECORD_DEL_FILENAME_EXT && p.secondaryBelongsToSet(rec) {
-			if !p.v.validateFileNameDentry(rec.data) {
-				continue
-			}
-
-			p.setChecksum = exfatDirSetChecksumAdd(p.setChecksum, rec.data, false)
-			p.nameUnits = appendUTF16LEUnits(p.nameUnits, rec.bytes(2, EXFAT_DIRRECORD_SIZE), 15)
-
-			if p.remainingSC < 1 {
-				continue
-			}
-			p.remainingSC--
-			if p.remainingSC != 0 {
-				continue
-			}
-
-			// A set with no stream extension has no cluster, no length and no
-			// name length; emitting it would invent a file that is not there.
-			if !p.sawStream {
-				p.clearParsedEntry()
-				continue
-			}
-
-			p.finishEntrySet(&entries)
-			p.clearParsedEntry()
-		}
+		// Everything else that is not part of a file entry set means nothing
+		// once its directory is gone, so what takeSetRecord declines is skipped.
+		p.takeSetRecord(rec, &entries)
 	}
 
 	return entries
@@ -333,6 +501,7 @@ func (p *dirParser) parseDirChunk(cluster uint32, clusterdata []byte, entries *[
 
 	for p.offset < len(clusterdata) {
 		if clusterdata[p.offset] == 0 {
+			p.cutOff("the end-of-directory record")
 			return true
 		}
 
@@ -342,6 +511,11 @@ func (p *dirParser) parseDirChunk(cluster uint32, clusterdata []byte, entries *[
 		}
 
 		p.dirtype = rec.typeByte()
+
+		if p.takeSetRecord(rec, entries) {
+			p.offset += EXFAT_DIRRECORD_SIZE
+			continue
+		}
 
 		switch p.dirtype {
 		case EXFAT_DIRRECORD_LABEL:
@@ -373,46 +547,6 @@ func (p *dirParser) parseDirChunk(cluster uint32, clusterdata []byte, entries *[
 			p.virtualEntry = Entry{etype: p.dirtype, name: ACT}
 			p.addressRecord(&p.virtualEntry)
 			*entries = append(*entries, p.virtualEntry)
-		default:
-			if (p.dirtype & 0x7f) == EXFAT_DIRRECORD_DEL_FILEDIR {
-				if p.v.validateFileDentry(rec.data) {
-					p.beginEntrySet(rec)
-				}
-			}
-			if ((p.dirtype & 0x7f) == EXFAT_DIRRECORD_DEL_STREAM_EXT) &&
-				p.secondaryBelongsToSet(rec) {
-				if !p.sawStream && p.v.validateFileStreamDentry(rec.data) {
-					p.setChecksum = exfatDirSetChecksumAdd(p.setChecksum, rec.data, false)
-					p.populateDirRecordStreamSeen(rec)
-					p.expectedNameLen = int(p.entry.nameLen)
-					p.sawStream = true
-				}
-			}
-			// Name records are folded into the checksum only while a set is
-			// open. A stray 0xC1 outside one - slack, or a directory whose
-			// primary record was never parsed - would otherwise corrupt the
-			// running checksum and prepend its bytes to the next real name.
-			if ((p.dirtype & 0x7f) == EXFAT_DIRRECORD_DEL_FILENAME_EXT) &&
-				p.secondaryBelongsToSet(rec) {
-				if p.v.validateFileNameDentry(rec.data) {
-					p.setChecksum = exfatDirSetChecksumAdd(p.setChecksum, rec.data, false)
-
-					raw := rec.bytes(2, EXFAT_DIRRECORD_SIZE)
-					p.nameUnits = appendUTF16LEUnits(p.nameUnits, raw, 15)
-
-					if p.remainingSC >= 1 {
-						p.remainingSC--
-
-						if p.remainingSC == 0 {
-							if p.sawStream {
-								p.finishEntrySet(entries)
-							} else {
-								p.clearParsedEntry()
-							}
-						}
-					}
-				}
-			}
 		}
 
 		p.offset += EXFAT_DIRRECORD_SIZE
@@ -510,6 +644,4 @@ func (p *dirParser) populateDirRecordStreamSeen(rec dirRecordView) {
 	// Entry.AllocationPossible, and a bit it does not interpret survives into a
 	// report instead of being dropped here.
 	p.entry.secondaryFlags = rec.byteAt(1)
-
-	p.remainingSC--
 }
