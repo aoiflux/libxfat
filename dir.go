@@ -137,10 +137,11 @@ func (e *ExFAT) ExtractAllFiles(ctx context.Context, dstdir string) error {
 //
 // Both decisions it makes about an entry - whether to index it, and whether to
 // descend into it - are taken before the name is rewritten. The synthetic
-// entries identify themselves by name, so "$MBR" turned into "/$MBR" stops
-// answering to IsVirtualEntry and reads as an ordinary invalid entry: composing
-// the path first silently dropped $MBR and $FAT1 from the results, which is why
-// this returned two fewer entries than ContiguousFiles on the same volume.
+// entries once identified themselves by name, so "$MBR" turned into "/$MBR"
+// stopped answering to IsVirtualEntry: composing the path first silently dropped
+// $MBR and $FAT1 from the results, which is why this returned two fewer entries
+// than ContiguousFiles on the same volume. They now go by record type, which a
+// path cannot change, and deciding first still costs nothing.
 func (e *ExFAT) ContiguousFilePaths(entries []Entry, path string) ([]Entry, error) {
 	// Most entries on a volume are indexable, so this level is the best estimate
 	// of the result available before the walk. Seeding from it turns the dozen
@@ -503,7 +504,7 @@ func (e *ExFAT) createVirtualEntries() []Entry {
 	// The boot region is 12 sectors of the volume's own sector size, which is
 	// not necessarily 512.
 	mbrEntry := Entry{
-		etype:          0xFF, // Virtual entry type
+		etype:          syntheticEntryType,
 		name:           MBR,
 		dataLen:        uint64(VBR_SIZE) * uint64(e.vbr.sectorSize),
 		entryAttr:      ENTRY_ATTR_SYSTEM_MASK | ENTRY_ATTR_HIDDEN_MASK,
@@ -516,7 +517,7 @@ func (e *ExFAT) createVirtualEntries() []Entry {
 
 	// $FAT1 virtual entry - represents the first FAT
 	fat1Entry := Entry{
-		etype:          0xFF, // Virtual entry type
+		etype:          syntheticEntryType,
 		name:           FAT1,
 		dataLen:        fatBytes,
 		validDataLen:   fatBytes,
@@ -531,7 +532,7 @@ func (e *ExFAT) createVirtualEntries() []Entry {
 	// two tables is itself an evidentiary signal.
 	if e.vbr.numberOfFats == 2 {
 		fat2Entry := Entry{
-			etype:          0xFF, // Virtual entry type
+			etype:          syntheticEntryType,
 			name:           FAT2,
 			dataLen:        fatBytes,
 			validDataLen:   fatBytes,
@@ -545,7 +546,7 @@ func (e *ExFAT) createVirtualEntries() []Entry {
 
 	// $OrphanFiles virtual directory - represents orphaned/unlinked files
 	orphanEntry := Entry{
-		etype:          0xFF, // Virtual entry type
+		etype:          syntheticEntryType,
 		name:           ORPHANFILES,
 		dataLen:        0,
 		entryAttr:      ENTRY_ATTR_DIR_MASK | ENTRY_ATTR_SYSTEM_MASK | ENTRY_ATTR_HIDDEN_MASK,

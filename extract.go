@@ -314,21 +314,7 @@ func (x *extraction) visit(path string, depth int, _ uint32, entry Entry) error 
 		}
 		x.stack = append(x.stack, dir)
 	}
-	if err := x.emit(rec); err != nil {
-		return err
-	}
-
-	// The walk recognises the metadata it reports by name, so it does not descend a
-	// real directory that happens to share one, and does not report that it did
-	// not. Its contents would otherwise vanish from the extraction without a word.
-	if entry.IsDir() && entry.EntryType() == EXFAT_DIRRECORD_FILEDIR && entry.IsSpecialFile() {
-		return x.emit(ExtractRecord{
-			Path: path, HostPath: rec.HostPath, Entry: entry, Outcome: OutcomeContentsNotWalked,
-			Err: fmt.Errorf("%w: the walk does not descend a directory named %q, a name the library reserves for metadata",
-				ErrDirectoryNotWalked, entry.Name()),
-		})
-	}
-	return nil
+	return x.emit(rec)
 }
 
 // makeDir creates one directory. Mkdir, unlike MkdirAll, fails on anything already

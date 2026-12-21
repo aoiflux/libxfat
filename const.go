@@ -68,6 +68,14 @@ const (
 	EXFAT_DIRRECORD_FILENAME_EXT     = 0xC1
 	EXFAT_DIRRECORD_DEL_FILENAME_EXT = 0x41
 
+	// syntheticEntryType is the record type of the entries the library invents
+	// rather than reads: $MBR, $FAT1 and $FAT2 for regions no directory record
+	// describes, and the empty $OrphanFiles directory. The parser makes entries
+	// only of file, bitmap, up-case, volume GUID, TexFAT and ACT records, so no
+	// entry read from a volume carries it, and it tells the library's own entries
+	// from a real file or directory that a volume holds under the same name.
+	syntheticEntryType = 0xFF
+
 	// Bits of GeneralSecondaryFlags, the byte at offset 1 of a stream extension
 	// entry. Section 7.4.1 of the specification.
 	//

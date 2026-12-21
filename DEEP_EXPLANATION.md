@@ -905,17 +905,19 @@ ExFAT has metadata files:
 - `$TexFAT`: Trans-exFAT metadata
 - `$ACT`: Access Control Table
 
-The parser identifies and protects these:
+The library identifies these by their record type, never by name. exFAT reserves
+none of the names, so a real file called `$BitMap` is an ordinary file:
 
 ```go
 func (e Entry) IsSpecialFile() bool {
-    return e.IsBitmapUpcase() ||
-           e.name == VOLUME_GUID ||
-           e.name == TEXFAT ||
-           e.name == ACT
+    switch e.etype {
+    case EXFAT_DIRRECORD_BITMAP, EXFAT_DIRRECORD_UPCASE,
+        EXFAT_DIRRECORD_VOLUME_GUID, EXFAT_DIRRECORD_TEXFAT, EXFAT_DIRRECORD_ACT,
+        syntheticEntryType: // $MBR, $FAT1, $FAT2, $OrphanFiles
+        return true
+    }
+    return false
 }
-
-// Users can't accidentally corrupt system files
 ```
 
 ---

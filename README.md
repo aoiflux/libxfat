@@ -725,7 +725,11 @@ metadata easier to inspect from the root listing, including:
 - `$FAT2`
 
 Use `entry.IsSpecialFile()` and `entry.IsVirtualEntry()` to distinguish them
-from regular files and directories.
+from regular files and directories. Both go by record type, never by name.
+exFAT reserves none of these names, so a volume can hold a real file or
+directory called `$BitMap` or `$MBR`, and it is walked, listed and read like any
+other entry. A real `$OrphanFiles` directory in the root shares its path with the
+synthetic one; `EntryType()` tells them apart, 0xFF being the library's own.
 
 `$FAT2` is emitted only when the volume boot record declares two FATs, as TexFAT
 volumes do; comparing the two tables is itself an evidentiary signal.

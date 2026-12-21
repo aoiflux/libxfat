@@ -484,6 +484,9 @@ func (w *treeWalk) report(entries []Entry, prefix string, parent uint32, depth i
 			return err
 		}
 
+		// The synthetic $OrphanFiles is the one special entry that is a directory,
+		// and it has no clusters to read. A real directory is never special,
+		// whatever it is called; see Entry.IsVirtualEntry.
 		if !entry.IsDir() || entry.IsSpecialFile() {
 			continue
 		}

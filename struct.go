@@ -189,20 +189,40 @@ func (e Entry) IsInvalid() bool {
 func (e Entry) IsValid() bool {
 	return e.etype == EXFAT_DIRRECORD_FILEDIR || e.IsVirtualEntry()
 }
+
+// IsVirtualEntry reports whether the library invented the entry rather than read
+// it: $MBR, $FAT1 and $FAT2 for regions of the volume no directory record
+// describes, and the empty $OrphanFiles directory.
+//
+// It, IsBitmapUpcase and IsSpecialFile go by record type, never by name. exFAT
+// reserves none of these names, so a volume can hold a real file or directory
+// called $MBR or $BitMap, and that is evidence like any other entry. Matching on
+// the name took such a directory for metadata: walks did not enter it, ReadDir
+// listed it as empty, and OpenEntry refused such a file as invalid. It also
+// failed for the library's own entries once a caller had written a path into
+// their names.
 func (e Entry) IsVirtualEntry() bool {
-	// Virtual entries created for filesystem metadata (like $MBR, $FAT1, $OrphanFiles)
-	return e.name == MBR || e.name == FAT1 || e.name == FAT2 || e.name == ORPHANFILES
+	return e.etype == syntheticEntryType
 }
+
+// IsBitmapUpcase reports whether the entry is the volume's allocation bitmap or
+// up-case table record. See IsVirtualEntry for why it goes by record type.
 func (e Entry) IsBitmapUpcase() bool {
-	return e.name == BITMAP || e.name == UPCASE || e.etype == EXFAT_DIRRECORD_BITMAP || e.etype == EXFAT_DIRRECORD_UPCASE
+	return e.etype == EXFAT_DIRRECORD_BITMAP || e.etype == EXFAT_DIRRECORD_UPCASE
 }
+
+// IsSpecialFile reports whether the entry is one of the volume's own metadata
+// records - the allocation bitmap, the up-case table, the volume GUID, TexFAT and
+// ACT records - or an entry the library invented. A file or directory record is
+// never special, whatever it is called; see IsVirtualEntry.
 func (e Entry) IsSpecialFile() bool {
-	// Check if entry is a special/metadata file (bitmap, upcase, volume GUID, TexFAT, ACT, or virtual entries)
-	if e.IsBitmapUpcase() || e.IsVirtualEntry() {
+	switch e.etype {
+	case EXFAT_DIRRECORD_BITMAP, EXFAT_DIRRECORD_UPCASE,
+		EXFAT_DIRRECORD_VOLUME_GUID, EXFAT_DIRRECORD_TEXFAT, EXFAT_DIRRECORD_ACT,
+		syntheticEntryType:
 		return true
 	}
-	return e.name == VOLUME_GUID || e.name == TEXFAT || e.name == ACT ||
-		e.etype == EXFAT_DIRRECORD_VOLUME_GUID || e.etype == EXFAT_DIRRECORD_TEXFAT || e.etype == EXFAT_DIRRECORD_ACT
+	return false
 }
 
 // IsRegion reports whether the entry maps onto a fixed byte range of the image

@@ -15,9 +15,10 @@ now refuses a path that already exists instead of truncating it, which breaks a
 caller that relied on overwriting. `ExtractAllFiles` refuses what it used to
 write through and returns every failure, not the first. `StopOnReadError` now
 stops at every omission of live data, not only at an unreadable directory. A
-walk of a healthy volume reports what it did before, with one exception, listed
+walk of a healthy volume reports what it did before, with two exceptions, listed
 under Fixed: a file whose entry set carries a vendor extension record now
-appears. The report schema is unchanged.
+appears, and so does everything inside a real directory named like one of the
+library's metadata entries. The report schema is unchanged.
 
 **The extraction contract.** `ExtractAllFiles` writes nothing outside `dstdir`.
 It overwrites, follows and reuses nothing already there. It refuses a name the
@@ -151,6 +152,22 @@ and an error it returns stops the walk and is returned unchanged.
   complete** (XFAT-5). It is now `SkipPartialRead` with an error wrapping
   `ErrTruncatedChain`. A contiguous directory is read by its length and cannot be
   cut short this way.
+- **A real file or directory named like a metadata entry was taken for one**
+  (XFAT-7). The library told its own entries apart by name, and exFAT reserves
+  none of those names. An entry set called `$BitMap`, `$UpCase`, `$Volume GUID`,
+  `$TexFAT`, `$ACT`, `$MBR`, `$FAT1`, `$FAT2` or `$OrphanFiles` was therefore
+  treated as metadata, on a healthy volume as much as on a crafted one. A walk
+  delivered such a directory but never entered it and did not call `OnSkip`,
+  even under `StopOnReadError`, and `ReadDir` listed it as empty. `OpenEntry`
+  refused a file called `$Volume GUID`, `$TexFAT` or `$ACT` as invalid.
+  `ContiguousFiles` left out those three and `$BitMap` and `$UpCase`.
+  `RecordedNameHash` and `VerifyNameHash` said none of the nine had a hash, and
+  `Report` listed them as metadata or virtual. `IsSpecialFile`, `IsVirtualEntry`
+  and `IsBitmapUpcase` now go by record type, so such an entry is an ordinary
+  file or directory everywhere. A real `$OrphanFiles` in the root shares the path
+  `/$OrphanFiles` with the synthetic one, and `EntryType` tells them apart.
+  Extraction creates the real one and reports the synthetic one as refused with
+  `fs.ErrExist`.
 - **`ExtractAllFiles` lost, overwrote and misplaced evidence and returned nil**
   (issue #2). On Windows, a file named `NUL` was written to the null device. Of
   `space` and `space `, Win32 stripped the second name, so it overwrote the
@@ -168,24 +185,19 @@ and an error it returns stops the walk and is returned unchanged.
   nil error** (issue #2). `ExtractAllFiles` set no `OnSkip`, so an unreadable,
   cut-short, cross-linked or depth-capped directory looked empty on disk. It is
   now reported as `OutcomeContentsNotWalked`. So is an entry set the walk
-  dropped, and so is a real directory whose name the library reserves for its
-  metadata entries (`$BitMap`, `$MBR`, `$OrphanFiles` and the rest), which the
-  walk does not descend.
+  dropped.
 - **A damaged file's failure hid the next one's** (issue #2). Only the first
   failure was returned. Each damaged file is now reported, and each is still
   written as far as it could be located.
 
 Not changed: `ReadDir`, `ReadRootDir` and `RecoverDeletedEntries` return what
-they did before, and do not report dropped sets; `ReadDir` still fails a
-directory whose last cluster straddles the end of the image with
-`io.ErrUnexpectedEOF`. `Report` and `ReportDeep` do not surface skips. A sweep
-with `IncludeRecovered` whose `$BitMap` data, not only its cluster, runs past the
-end of the image still fails. A walk still recognises its metadata entries by
-name, so it neither descends nor reports through `OnSkip` a real directory named
-`$BitMap`, `$UpCase`, `$MBR`, `$FAT1`, `$FAT2`, `$OrphanFiles`, `$Volume GUID`,
-`$TexFAT` or `$ACT`; extraction reports one. Extraction keeps writing the
-synthetic `$MBR`, `$FAT1` and `$FAT2` as files and `$OrphanFiles` as an empty
-directory, with the same permissions as before.
+they did before, apart from the directories XFAT-7 fixes, and do not report
+dropped sets; `ReadDir` still fails a directory whose last cluster straddles the
+end of the image with `io.ErrUnexpectedEOF`. `Report` and `ReportDeep` do not
+surface skips. A sweep with `IncludeRecovered` whose `$BitMap` data, not only
+its cluster, runs past the end of the image still fails. Extraction keeps
+writing the synthetic `$MBR`, `$FAT1` and `$FAT2` as files and `$OrphanFiles` as
+an empty directory, with the same permissions as before.
 
 ## [1.4.2] - 2026-11-09
 

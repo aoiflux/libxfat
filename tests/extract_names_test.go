@@ -24,7 +24,7 @@ const (
 	exDotDot   = 121 // /crafted/..
 	exBadDir   = 122 // /crafted/bad:dir
 	exSlashDir = 123 // /crafted/x/y, one directory whose name holds a slash
-	exReserved = 124 // /crafted/$BitMap, a real directory with a name the library reserves
+	exReserved = 124 // /crafted/$BitMap, a real directory under a name the library gives a metadata entry
 	exContent  = 130 // the first of the clusters holding the crafted files' content, one each
 
 	// exContentSize is every crafted file's length. Each file's bytes are unique to
@@ -74,8 +74,8 @@ type namesImage struct {
 //	/crafted/..                a directory named "..", holding b.txt
 //	/crafted/bad:dir           a directory with a forbidden name, holding child.txt
 //	/crafted/x/y               one directory whose name holds a slash, holding z.txt
-//	/crafted/$BitMap           a real directory, holding hidden.txt, that the walk
-//	                           does not descend because of its name
+//	/crafted/$BitMap           a real directory, holding hidden.txt, under a name
+//	                           the library also gives a metadata entry
 //
 // The names are in that order on disk, so a host that merges two of them would
 // let the second overwrite the first.
@@ -432,29 +432,27 @@ func TestExtractAllFilesCollisionsAreReported(t *testing.T) {
 	}
 }
 
-// TestExtractAllFilesReportsReservedNameDirectory covers a real directory whose
-// name the library reserves for its own metadata entries. The walk reports it but
-// does not descend it, so its contents cannot be extracted; that has to be said,
-// because otherwise they vanish without a word.
-func TestExtractAllFilesReportsReservedNameDirectory(t *testing.T) {
+// TestExtractAllFilesDescendsReservedNameDirectory covers a real directory whose
+// name the library also gives one of its own metadata entries. The walk used to
+// deliver it without entering it, so its contents could not be extracted. It is an
+// ordinary directory, extracted with everything in it.
+func TestExtractAllFilesDescendsReservedNameDirectory(t *testing.T) {
 	img := buildNamesImage(t)
 	vol := openNamesImage(t, img.image)
 	dst := t.TempDir()
 
+	// The other crafted names are refused, so the extraction as a whole is not
+	// complete; this directory's part of it is.
 	records, err := extractWithRecords(t, vol, dst, libxfat.ExtractOptions{})
 	if !errors.Is(err, libxfat.ErrExtractionIncomplete) {
 		t.Fatalf("extract = %v, want ErrExtractionIncomplete", err)
 	}
 
-	got := recordsAt(records, "/crafted/$BitMap")
-	if len(got) != 2 {
-		t.Fatalf("/crafted/$BitMap has %d records, want 2: %+v", len(got), got)
+	const dir, hidden = "/crafted/$BitMap", "/crafted/$BitMap/hidden.txt"
+	if got := recordsAt(records, dir); len(got) != 1 {
+		t.Errorf("%s has %d records, want 1: %+v", dir, len(got), got)
 	}
-	if got[0].Outcome != libxfat.OutcomeExtracted {
-		t.Errorf("/crafted/$BitMap: %q (%v), want extracted", got[0].Outcome, got[0].Err)
-	}
-	if got[1].Outcome != libxfat.OutcomeContentsNotWalked || !errors.Is(got[1].Err, libxfat.ErrDirectoryNotWalked) {
-		t.Errorf("/crafted/$BitMap: second record %q (%v), want contents-not-walked with ErrDirectoryNotWalked",
-			got[1].Outcome, got[1].Err)
-	}
+	wantOutcome(t, records, dir, libxfat.OutcomeExtracted, nil)
+	wantOutcome(t, records, hidden, libxfat.OutcomeExtracted, nil)
+	wantContent(t, dst, strings.TrimPrefix(hidden, "/"), img.content[hidden])
 }
