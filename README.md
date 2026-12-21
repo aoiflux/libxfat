@@ -24,8 +24,10 @@ The library is read-oriented. It does not create or modify exFAT volumes.
 - Say what the format itself can record, so a consumer can tell "exFAT keeps no
   such field" from "the field was empty here".
 - Safe for concurrent use: one open volume, many goroutines.
-- Extract regular files while preserving directory structure, plus the
-  filesystem's own metadata streams and regions.
+- Extract the whole tree into one directory without writing outside it,
+  overwriting what is there or following a link, and account for every entry:
+  each one not extracted whole is reported with its path and the reason. The
+  filesystem's own metadata streams and regions can be extracted too.
 - Report full MACB timestamps in UTC, anchored by the exFAT UTC offset fields.
 - Report volume statistics such as cluster size, used space, and allocation
   bitmap counts.
@@ -131,6 +133,8 @@ The internal parser architecture and zero-copy boundaries are documented in
     ├── dir_record.go
     ├── entry.go
     ├── extent_reader.go # io.ReaderAt over a file's located ranges
+    ├── extract.go       # ExtractAllFilesWithOptions and its records
+    ├── extractname.go   # the names extraction refuses, and why
     ├── file.go          # OpenEntry and *File
     ├── fragment.go      # Range, FragmentResult, the extent API
     ├── identity.go      # FileID and entry addressing
@@ -526,9 +530,72 @@ says what its filesystem could and could not record.
 
 - `ExtractEntryContent(entry Entry, dstpath string) error`
 - `ExtractAllFiles(ctx context.Context, dstdir string) error`
+- `ExtractAllFilesWithOptions(ctx context.Context, dstdir string, opts ExtractOptions) error`
 
-`ExtractAllFiles` walks the tree itself and writes nothing to stdout. A name that
-would resolve outside the destination directory is refused rather than followed.
+`ExtractAllFiles` walks the live tree and writes each directory and file beneath
+`dstdir` under the name the volume records. It creates `dstdir` if needed, and
+writes nothing to stdout. Extraction is built so that a crafted image, or whatever
+is already in the destination, cannot make it lose or misplace evidence:
+
+- **Nothing outside `dstdir` is written.** Every path is resolved through an
+  `os.Root`, so neither a name on the volume nor a link in the destination can
+  lead out of it.
+- **Nothing is overwritten or followed.** A file, directory, symbolic link,
+  junction or hard link already at a target path is left alone, and that entry is
+  refused with an error matching `fs.ErrExist`. Extracting twice into one
+  directory writes nothing the second time and says so for each entry.
+- **A name the host would mishandle is refused, not renamed**, because the name is
+  evidence. Each refusal wraps `ErrNameRefused` and names the rule, and everything
+  beneath a refused directory is refused with `ErrParentNotExtracted`.
+- **Every entry is accounted for.** A nil error means every entry was written
+  whole under its own name. Otherwise the error is an `errors.Join` of one
+  `*ExtractError` per entry that was not, and one failure never stops the rest.
+
+Which names are refused:
+
+| Name | Windows | Linux, macOS | With `PortableNames` |
+|---|---|---|---|
+| A control character, or any of `" * / : < > ? \` and the vertical bar | refused | refused | refused |
+| `.` or `..` | refused | refused | refused |
+| Ends in a dot or a space (`dot.`, `space `) | refused | extracted | refused |
+| A device name, with or without an extension (`NUL`, `COM1`, `nul .txt`) | refused | extracted | refused |
+| One name twice, or two differing only in case on a case-insensitive host | second refused | second refused | second refused |
+
+The first two rows are names exFAT itself forbids, so only a crafted or damaged
+volume holds them; they are refused everywhere so an image extracts to the same
+files on every host. Set `PortableNames` when extracting onto a Windows
+filesystem from another host, such as an NTFS mount or `/mnt/c` under WSL. Use
+`ExtractEntryContent` to write a refused entry to a path you choose.
+
+`ExtractAllFilesWithOptions` adds an `OnEntry` callback that receives one
+`ExtractRecord` for every entry the walk reaches. Each record gives the evidence
+path, where the entry was written (`HostPath`), an outcome (`extracted`,
+`incomplete`, `refused` or `not-applicable`), the bytes written and the error.
+Supplementary records cover a directory whose contents the walk could not deliver
+(`contents-not-walked`, carrying the walk's `SkipReason`), and an entry the host
+does not list under the name it was created with (`name-altered`). After
+extraction, each directory is listed once to check the names in it; set
+`SkipNameVerification` to skip that. With `OnEntry` set, failures go only to the
+callback, and the error returned just counts them:
+
+```go
+err := fs.ExtractAllFilesWithOptions(ctx, outdir, libxfat.ExtractOptions{
+    OnEntry: func(r libxfat.ExtractRecord) error {
+        if r.Outcome != libxfat.OutcomeExtracted && r.Outcome != libxfat.OutcomeNotApplicable {
+            log.Printf("%s %s: %v", r.Outcome, r.Path, r.Err)
+        }
+        return nil
+    },
+})
+if errors.Is(err, libxfat.ErrExtractionIncomplete) {
+    // Something was not extracted whole; OnEntry has said what.
+}
+```
+
+`ExtractEntryContent` writes one entry to a new file at `dstpath`. Like
+extraction of the whole tree, it refuses a path that already exists, including a
+link, with an error matching `fs.ErrExist`. It does not check the name, because the
+caller chose the path.
 
 ### Deleted Entry Recovery
 
@@ -676,6 +743,12 @@ for _, entry := range entries {
 }
 ```
 
+Joining an entry's name onto a directory is safe here only because these names
+are the library's own. Do not use that pattern for ordinary entries: a name on a
+crafted volume can be `..`, contain a separator, or be a Windows device name.
+`ExtractAllFilesWithOptions` checks names; `ExtractEntryContent` writes wherever
+it is told.
+
 ## Examples
 
 Runnable examples live under `examples/`.
@@ -699,7 +772,8 @@ The example programs cover:
 - Listing root directory entries, including metadata and virtual entries.
 - Walking the whole tree and printing each entry's kind, marks, identity and path.
 - Reporting volume and allocation statistics.
-- Extracting all regular files into an output directory.
+- Extracting the whole tree into an output directory, and listing every entry not
+  extracted whole.
 - Writing the JSON report, or its aggregate counters with `-summary`.
 
 ## Testing
@@ -718,7 +792,9 @@ The repository includes both package-level tests and higher-level tests under
 - Root directory parsing.
 - Virtual and special entry behavior.
 - Allocation bitmap counting.
-- Path-preserving extraction behavior.
+- Extraction safety: names a host would mishandle, links, junctions, hard links
+  and existing files in the destination, repeat runs, damaged files, and the one
+  record each entry gets.
 - Equivalence between the `*os.File` and `io.ReaderAt` paths.
 - Partition-relative and 4096-byte-sector volumes.
 - Timestamp decoding, including UTC offsets and malformed dates.
@@ -747,6 +823,13 @@ without `StopOnReadError`, called `OnSkip`:
 
 ```bash
 go test -fuzz FuzzWalkNeverLosesSilently -fuzztime 60s -fuzzminimizetime 5s ./tests/
+```
+
+Another holds extraction's name check to its promise, that a name it accepts is
+one local path component:
+
+```bash
+go test -fuzz FuzzExtractName -fuzztime 60s .
 ```
 
 ### Real Images

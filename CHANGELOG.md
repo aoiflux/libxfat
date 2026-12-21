@@ -6,13 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-To be released as v1.5.0. The Go API is additive: one reason, one type and two
-errors are new, and nothing was removed, renamed or re-signatured. One default
-changed because it was itself the bug: `StopOnReadError` now stops at every
-omission of live data, not only at an unreadable directory (see Changed). A walk
-of a healthy volume reports what it did before, with one exception, listed under
-Fixed: a file whose entry set carries a vendor extension record now appears. The
-report schema is unchanged.
+To be released as v1.5.0. It closes two kinds of silent loss: walks that stepped
+over part of a damaged volume and returned nil, and extraction that lost,
+overwrote or misplaced evidence and returned nil (issue #2). The Go API is
+additive: nothing was removed, renamed or re-signatured. Three defaults changed
+because they were the bug, and are listed under Changed. `ExtractEntryContent`
+now refuses a path that already exists instead of truncating it, which breaks a
+caller that relied on overwriting. `ExtractAllFiles` refuses what it used to
+write through and returns every failure, not the first. `StopOnReadError` now
+stops at every omission of live data, not only at an unreadable directory. A
+walk of a healthy volume reports what it did before, with one exception, listed
+under Fixed: a file whose entry set carries a vendor extension record now
+appears. The report schema is unchanged.
+
+**The extraction contract.** `ExtractAllFiles` writes nothing outside `dstdir`.
+It overwrites, follows and reuses nothing already there. It refuses a name the
+host would mishandle rather than renaming it. A nil error means every entry the
+walk reached was written whole under the name the volume records. Otherwise
+every entry that was not is reported with its path and the reason, and one
+failure never stops the rest.
 
 **The walk contract.** With `StopOnReadError` set, a walk either delivers every
 live entry it reaches, or returns a `*SkipError` naming the first one it could
@@ -44,8 +56,48 @@ and an error it returns stops the walk and is returned unchanged.
   received. It matches **`ErrWalkIncomplete`** and unwraps to `Err`, so a check
   such as `errors.Is(err, ErrBadCluster)` keeps working.
 - **`ErrEntrySetDropped`** and **`ErrWalkIncomplete`**.
+- **`ExtractAllFilesWithOptions`** and **`ExtractOptions`**. `PortableNames`
+  applies the Windows name rules on any host, for extraction onto an NTFS mount
+  or `/mnt/c` under WSL. `SkipNameVerification` turns off the check that the host
+  lists every entry under the name it was created with. `OnEntry` receives one
+  **`ExtractRecord`** for every entry the walk reaches. A record gives the
+  evidence path, the `HostPath` written, an **`ExtractOutcome`**, the bytes
+  written and the error. Each entry gets one of `OutcomeExtracted`,
+  `OutcomeIncomplete`, `OutcomeRefused` or `OutcomeNotApplicable`.
+  `OutcomeContentsNotWalked` and `OutcomeNameAltered` are supplementary records.
+  With `OnEntry` set, failures go to it alone, and the error returned counts
+  them.
+- **`ExtractError`**, one entry not extracted whole, as `ExtractAllFiles` joins
+  them. It matches **`ErrExtractionIncomplete`** and unwraps to its cause.
+- **`ErrNameRefused`**, **`ErrParentNotExtracted`**, **`ErrDirectoryNotWalked`**
+  and **`ErrNameAltered`**, the causes extraction reports.
 
 ### Changed
+
+- **`ExtractEntryContent` refuses a path that already exists** (issue #2). A
+  file, a symbolic link, even a dangling one, or a hard link at `dstpath` is left
+  as it is, and the call fails with an error matching `fs.ErrExist`. It used to
+  truncate the file, or follow the link and write wherever it led. A caller that
+  overwrote on purpose must now remove the file first. A failure to close the
+  file, which can mean the content never reached the disk, is now returned
+  rather than dropped.
+- **`ExtractAllFiles` returns every failure, not the first** (issue #2). The
+  error is an `errors.Join` of one `*ExtractError` per entry not extracted whole,
+  each matching `ErrExtractionIncomplete`. An entry it cannot create no longer
+  stops the extraction: a failed directory creation used to abort it. A name it
+  refuses now wraps `ErrNameRefused` instead of `ErrOutOfBounds`.
+- **`ExtractAllFiles` refuses what it used to write through** (issue #2).
+  Anything already at a target path is refused with `fs.ErrExist`, so a second
+  extraction into the same directory writes nothing and reports every entry.
+  Names exFAT forbids are refused on every host: those holding a control
+  character or any of `" * / : < > ? \ |`, and also `.` and `..`. On Windows, or
+  anywhere with `PortableNames`, a name ending in a dot or a space and a device
+  name such as `NUL`, `COM1` or `nul .txt` are refused too. A refused directory's
+  whole subtree is refused with `ErrParentNotExtracted`. `ExtractEntryContent`
+  writes a refused entry to a path the caller chooses.
+- **`ExtractAllFiles` reports a directory the walk did not deliver whole**. It is
+  `OutcomeContentsNotWalked`, carrying the walk's `SkipReason`, so a volume with
+  an unreadable or truncated directory no longer extracts with a nil error.
 
 - **`StopOnReadError` refuses every omission of live data** (XFAT-6). It used to
   stop only at an unreadable directory. A live directory read only in part, one
@@ -99,13 +151,41 @@ and an error it returns stops the walk and is returned unchanged.
   complete** (XFAT-5). It is now `SkipPartialRead` with an error wrapping
   `ErrTruncatedChain`. A contiguous directory is read by its length and cannot be
   cut short this way.
+- **`ExtractAllFiles` lost, overwrote and misplaced evidence and returned nil**
+  (issue #2). On Windows, a file named `NUL` was written to the null device. Of
+  `space` and `space `, Win32 stripped the second name, so it overwrote the
+  first. `a:b` became an alternate data stream of a file named `a`. On every
+  host, a second run overwrote every file. A symbolic link to a directory inside
+  `dstdir` took the writes outside it, and a link to a file truncated the file
+  it pointed at. A directory named `..` put its contents at the top of the
+  destination, and a name holding a `/` was split into directories. Each case is
+  now refused and reported. Every path is resolved through an `os.Root` opened on
+  `dstdir`. Paths are built from the volume's own names by their depth in the
+  walk, never by splitting a composed path. Directories are created with `Mkdir`
+  and files with `O_EXCL`, so nothing that exists is ever reused. Thanks to the
+  reporter of issue #2 for the reproductions.
+- **A directory the walk could not read was extracted as an empty one, with a
+  nil error** (issue #2). `ExtractAllFiles` set no `OnSkip`, so an unreadable,
+  cut-short, cross-linked or depth-capped directory looked empty on disk. It is
+  now reported as `OutcomeContentsNotWalked`. So is an entry set the walk
+  dropped, and so is a real directory whose name the library reserves for its
+  metadata entries (`$BitMap`, `$MBR`, `$OrphanFiles` and the rest), which the
+  walk does not descend.
+- **A damaged file's failure hid the next one's** (issue #2). Only the first
+  failure was returned. Each damaged file is now reported, and each is still
+  written as far as it could be located.
 
 Not changed: `ReadDir`, `ReadRootDir` and `RecoverDeletedEntries` return what
 they did before, and do not report dropped sets; `ReadDir` still fails a
 directory whose last cluster straddles the end of the image with
 `io.ErrUnexpectedEOF`. `Report` and `ReportDeep` do not surface skips. A sweep
 with `IncludeRecovered` whose `$BitMap` data, not only its cluster, runs past the
-end of the image still fails.
+end of the image still fails. A walk still recognises its metadata entries by
+name, so it neither descends nor reports through `OnSkip` a real directory named
+`$BitMap`, `$UpCase`, `$MBR`, `$FAT1`, `$FAT2`, `$OrphanFiles`, `$Volume GUID`,
+`$TexFAT` or `$ACT`; extraction reports one. Extraction keeps writing the
+synthetic `$MBR`, `$FAT1` and `$FAT2` as files and `$OrphanFiles` as an empty
+directory, with the same permissions as before.
 
 ## [1.4.2] - 2026-11-09
 

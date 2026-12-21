@@ -1,0 +1,37 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Extraction behaves differently on each host - Windows device names and
+    # trailing dots, junctions, case folding, symlink privileges - so every test
+    # runs on all three. Go 1.25 is the minimum go.mod declares; os.Root's Windows
+    # behaviour has changed between releases, so the oldest supported one is
+    # tested as well as the newest.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        go: ["1.25.x", stable]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+      # Only on Linux: a Windows checkout has CRLF line endings, which gofmt reports
+      # for every file.
+      - name: gofmt
+        if: runner.os == 'Linux'
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test ./...
+      - name: race
+        if: runner.os == 'Linux'
+        run: go test -race ./...

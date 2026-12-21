@@ -21,7 +21,13 @@ Common flags:
 
 The `extract-all` example also requires:
 
-- `-out`: output directory where recovered files will be written.
+- `-out`: output directory where recovered files will be written. It is created
+  if missing, and nothing already in it is overwritten.
+
+and accepts:
+
+- `-portable`: refuse names Windows cannot store, such as `NUL` or `file.`, on
+  any host.
 
 The `list-all` example also accepts:
 
@@ -44,8 +50,9 @@ The `report` example also accepts:
   of free space.
 - `volume-stats`: parse the root directory and report volume label, cluster
   size, used space, allocation counts, and metadata entry totals.
-- `extract-all`: extract all regular files reachable from the root directory
-  into an output directory while preserving directory structure.
+- `extract-all`: extract the whole live tree into an output directory, print each
+  entry not extracted whole with the reason, and exit with status 1 if any was
+  not. `-portable` refuses names Windows cannot store on any host.
 - `report`: write the volume's JSON report - geometry, what the format can
   record, and one row per entry with its identity, its extents and how those
   extents were derived. `-summary` prints the counters instead, including the

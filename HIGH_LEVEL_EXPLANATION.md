@@ -109,7 +109,12 @@ Directories are just files containing entry records. Same parsing logic works re
 ### 4. Extracting Files
 ```go
 exfat.ExtractEntryContent(entry, outputPath)
-// Writes file data to disk
+// Writes one entry's data to a new file; refuses a path that already exists
+
+exfat.ExtractAllFiles(ctx, outputDir)
+// Writes the whole live tree beneath outputDir and reports every entry it did not
+// write whole - a name the host would mishandle, something already in the way, a
+// damaged chain - instead of overwriting, renaming or skipping it silently
 ```
 
 For each file:
@@ -312,14 +317,16 @@ if err != nil {
 entries, _ := exfat.ReadRootDir()
 
 // Process files
-for _, entry := range entries {
+for i, entry := range entries {
     if entry.IsFile() && !entry.IsDeleted() {
         fmt.Printf("File: %s (%d bytes)\n",
                    entry.Name(),
                    entry.Size())
 
-        // Extract if needed
-        exfat.ExtractEntryContent(entry, "/tmp/" + entry.Name())
+        // Extract if needed. The output name is chosen here, not taken from the
+        // volume: a crafted name can be "..", hold a separator, or be a Windows
+        // device such as NUL. ExtractAllFiles checks names; this call does not.
+        exfat.ExtractEntryContent(entry, filepath.Join(outDir, fmt.Sprintf("entry-%d.bin", i)))
     }
 }
 

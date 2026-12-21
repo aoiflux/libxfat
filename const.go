@@ -230,3 +230,27 @@ var ErrEntrySetDropped = errors.New("file entry set dropped")
 // the caller's own callback returned, without the caller having to know which
 // reasons exist.
 var ErrWalkIncomplete = errors.New("walk did not deliver every live entry")
+
+// ErrExtractionIncomplete is matched by every *ExtractError, and by the summary
+// ExtractAllFilesWithOptions returns when OnEntry is set: something the walk
+// reached was not written to the destination whole, under its own name.
+var ErrExtractionIncomplete = errors.New("extraction incomplete")
+
+// ErrNameRefused reports a name extraction will not create on the host, because
+// exFAT itself forbids it or because the host would store it as something else.
+// The rest of the message names the rule. The entry is still reported by Walk,
+// and ExtractEntryContent will write its content to a path the caller chooses.
+var ErrNameRefused = errors.New("name refused for extraction")
+
+// ErrParentNotExtracted reports an entry that was not extracted because a
+// directory above it was not. The message names that directory.
+var ErrParentNotExtracted = errors.New("parent directory was not extracted")
+
+// ErrDirectoryNotWalked reports a directory whose contents the walk did not
+// deliver, in whole or in part, so extraction could not write them.
+var ErrDirectoryNotWalked = errors.New("directory contents were not walked")
+
+// ErrNameAltered reports an extracted entry the host does not list under the
+// name it was created with: the host folded, normalised or otherwise rewrote
+// it, or the directory could not be listed to confirm it.
+var ErrNameAltered = errors.New("host does not list the name as created")

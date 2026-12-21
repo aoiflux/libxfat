@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 )
 
 func (e *ExFAT) hasBitmapEntry() bool {
@@ -69,50 +67,51 @@ func (e *ExFAT) ClusterSize() uint64 {
 	return e.vbr.clusterSize
 }
 
-// ExtractEntryContent writes the entry's content stream to dstpath.
+// ExtractEntryContent writes the entry's content stream to a new file at dstpath.
 //
 // Alongside regular files it accepts the filesystem's own metadata: the
 // $BitMap and $UpCase streams, and the $MBR, $FAT1 and $FAT2 regions. Those
 // entries report IsInvalid, because they are not file entry sets, but they do
 // have recoverable content and refusing them left them visible yet unreadable.
+//
+// dstpath must not exist. Anything already there - a file, or a link of any kind,
+// even one to nothing - is left as it is and the call fails with an error matching
+// fs.ErrExist, because overwriting it would destroy whatever it held and following
+// a link would write somewhere the caller did not name. Until v1.5.0 this
+// truncated an existing file and followed links.
+//
+// dstpath is the caller's own and is used as given: no name rule is applied, so
+// this is how to write out an entry ExtractAllFiles refused by name. Built from an
+// entry's name, it is only as safe as that name; ExtractAllFilesWithOptions is the
+// call that checks.
+//
+// A chain that ends early is written as far as it was located and then reported
+// with ErrTruncatedChain. An entry with no readable content creates nothing.
 func (e *ExFAT) ExtractEntryContent(entry Entry, dstpath string) error {
 	file, err := e.OpenEntry(entry)
 	if err != nil {
 		return err
 	}
 
-	// Created before the zero-length check, so that an entry with no content
-	// still yields an empty file rather than leaving the destination absent.
-	dstfile, err := os.Create(dstpath)
+	// Created before the content is read, so that an entry with no content still
+	// yields an empty file rather than leaving the destination absent.
+	dstfile, err := os.OpenFile(dstpath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, extractFilePerm)
 	if err != nil {
 		return err
 	}
-	defer dstfile.Close()
-
-	if entry.dataLen == 0 {
-		return nil
+	_, err = writeEntryContent(entry, file, dstfile)
+	// A file that fails to close may not hold what was written to it, so that is
+	// reported too - after a write error, which says more.
+	if cerr := dstfile.Close(); err == nil {
+		err = cerr
 	}
-
-	// One io.Copy over the entry's extents, in place of the three near-identical
-	// region, contiguous and chained extractors this used to dispatch between.
-	// A region is now simply a result with one range, which is what made them
-	// collapse.
-	if _, err := file.WriteTo(dstfile); err != nil {
-		return err
-	}
-
-	// A short chain is reported, not silently written as a shorter file. The
-	// bytes that were recovered are already on disk; the error says they are
-	// not the whole of what the entry claims.
-	if located, err := file.Located(); err == nil && located < file.Size() {
-		return fmt.Errorf("%w: %d of %d bytes recoverable for %q",
-			ErrTruncatedChain, located, file.Size(), entry.Name())
-	}
-	return nil
+	return err
 }
 
-// ExtractAllFiles writes every file in the volume's live directory tree to dstdir,
-// reproducing the directory structure beneath it.
+// ExtractAllFiles writes every file in the volume's live directory tree beneath
+// dstdir, reproducing the directory structure, and reports every entry it did not
+// write whole. It is ExtractAllFilesWithOptions with the zero ExtractOptions; see
+// it for what is refused and why.
 //
 // It walks the tree once and streams each file straight from its located extents, so
 // nothing is buffered whole and no entry is read twice. Deleted entries are not
@@ -121,75 +120,16 @@ func (e *ExFAT) ExtractEntryContent(entry Entry, dstpath string) error {
 // OpenEntry, or ExtractEntryContent, on a specific deleted entry when that is what
 // you want, and read FragmentResult's flags to see what the bytes are worth.
 //
-// A file whose chain is broken or truncated is written as far as it could be located
-// and then reported: the first such failure is returned after the walk completes, so
-// one damaged file does not cost the rest of the volume. Everything extractable is
-// extracted whatever this returns.
+// A nil error means every entry the walk reached was written whole, under the name
+// the volume records. Otherwise the error is an errors.Join of one *ExtractError for
+// each entry that was not, all matching ErrExtractionIncomplete. One failure does
+// not stop the rest: a file whose chain is broken is written as far as it could be
+// located, an entry that cannot be created is skipped, and extraction goes on.
 //
 // This prints nothing. It used to write every entry it touched to stdout and "Done!"
 // at the end, which made it unusable from anything that had its own output.
 func (e *ExFAT) ExtractAllFiles(ctx context.Context, dstdir string) error {
-	var firstFailure error
-
-	err := e.Walk(ctx, func(path string, _ uint32, entry Entry) error {
-		target, ok := extractionTarget(dstdir, path)
-		if !ok {
-			// A name the volume recorded resolved outside dstdir. Skipping it is
-			// not a silent loss: the entry is still reported by Walk, and
-			// ExtractEntryContent will write it wherever the caller chooses.
-			if firstFailure == nil {
-				firstFailure = fmt.Errorf("%w: %q resolves outside the destination", ErrOutOfBounds, path)
-			}
-			return nil
-		}
-
-		switch {
-		case entry.IsDir():
-			return os.MkdirAll(target, 0o755)
-		case !entry.IsValid(), !entry.IsInUse():
-			return nil
-		}
-
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if err := e.ExtractEntryContent(entry, target); err != nil && firstFailure == nil {
-			firstFailure = fmt.Errorf("%s: %w", path, err)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return firstFailure
-}
-
-// extractionTarget maps a walk path onto a path beneath dstdir, and reports
-// whether it stayed there.
-//
-// A name on an exFAT volume is whatever the records say it is. On a hostile or
-// merely damaged image that can be "..", or a string of them, and joining such a
-// name onto an output directory walks back out of it - so an extraction of an image
-// could write anywhere the process can write. The names are the evidence; refusing
-// to follow them out of the destination is the library's job.
-//
-// The leading separator is stripped first because a walk path is always absolute
-// and slash-separated, and joining an absolute path is not what is wanted here.
-func extractionTarget(dstdir, walkPath string) (string, bool) {
-	relative := filepath.Clean(filepath.FromSlash(strings.Trim(walkPath, "/")))
-	if relative == "." || filepath.IsAbs(relative) {
-		return "", false
-	}
-
-	target := filepath.Join(dstdir, relative)
-
-	// Clean has already collapsed any interior "..", so anything still climbing
-	// out shows up here as a relative path that starts with one.
-	back, err := filepath.Rel(dstdir, target)
-	if err != nil || back == ".." || strings.HasPrefix(back, ".."+string(filepath.Separator)) {
-		return "", false
-	}
-	return target, true
+	return e.ExtractAllFilesWithOptions(ctx, dstdir, ExtractOptions{})
 }
 
 // ContiguousFilePaths walks the tree below entries and returns the

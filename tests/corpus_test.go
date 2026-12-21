@@ -311,14 +311,21 @@ func TestCorpusExtract(t *testing.T) {
 					continue
 				}
 
+				// One output file at a time, removed once it has been checked, so the
+				// budget bounds the disk this uses. ExtractEntryContent refuses to
+				// overwrite, so the file has to go before the next one is written.
 				dst := filepath.Join(dir, "extract.bin")
-				if err := fs.ExtractEntryContent(entry, dst); err != nil {
+				err := fs.ExtractEntryContent(entry, dst)
+				info, statErr := os.Stat(dst)
+				if rmErr := os.Remove(dst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					t.Fatalf("remove %s: %v", dst, rmErr)
+				}
+				if err != nil {
 					t.Errorf("%s: ExtractEntryContent(): %v", entry.Name(), err)
 					continue
 				}
-				info, err := os.Stat(dst)
-				if err != nil {
-					t.Errorf("%s: Stat(): %v", entry.Name(), err)
+				if statErr != nil {
+					t.Errorf("%s: Stat(): %v", entry.Name(), statErr)
 					continue
 				}
 				if uint64(info.Size()) != entry.Size() {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -13,9 +14,10 @@ import (
 
 func main() {
 	imagePath := flag.String("image", "", "Path to an exFAT image file")
-	outDir := flag.String("out", "", "Directory where extracted files will be written")
+	outDir := flag.String("out", "", "Directory where extracted files will be written; created if missing")
 	optimistic := flag.Bool("optimistic", false, "Skip strict VBR offset verification")
 	offset := flag.Uint64("offset", 0, "Sector offset where the exFAT volume starts")
+	portable := flag.Bool("portable", false, "Refuse names Windows cannot store, on any host")
 	flag.Parse()
 
 	if *imagePath == "" || *outDir == "" {
@@ -34,18 +36,34 @@ func main() {
 		log.Fatalf("parse exFAT: %v", err)
 	}
 
-	if err := os.MkdirAll(*outDir, 0o755); err != nil {
-		log.Fatalf("create output directory: %v", err)
-	}
-
-	// Extraction reads the whole volume, so let Ctrl-C stop it. ExtractAllFiles
-	// keeps what it has already written.
+	// Extraction reads the whole volume, so let Ctrl-C stop it. What has already
+	// been written stays written.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	if err := exfat.ExtractAllFiles(ctx, *outDir); err != nil {
+	// Every entry gets a record. The ones worth a line are those not extracted
+	// whole: refused, incomplete, or a directory the walk could not deliver.
+	var extracted int
+	err = exfat.ExtractAllFilesWithOptions(ctx, *outDir, libxfat.ExtractOptions{
+		PortableNames: *portable,
+		OnEntry: func(r libxfat.ExtractRecord) error {
+			switch r.Outcome {
+			case libxfat.OutcomeExtracted:
+				extracted++
+			case libxfat.OutcomeNotApplicable:
+			default:
+				fmt.Fprintf(os.Stderr, "%-19s %s: %v\n", r.Outcome, r.Path, r.Err)
+			}
+			return nil
+		},
+	})
+	switch {
+	case errors.Is(err, libxfat.ErrExtractionIncomplete):
+		fmt.Printf("Extracted %d entries into %s; %v\n", extracted, *outDir, err)
+		os.Exit(1)
+	case err != nil:
 		log.Fatalf("extract files: %v", err)
 	}
 
-	fmt.Printf("Extracted files into %s\n", *outDir)
+	fmt.Printf("Extracted %d entries into %s\n", extracted, *outDir)
 }
